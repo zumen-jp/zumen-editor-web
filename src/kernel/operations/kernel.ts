@@ -2,11 +2,17 @@ import type { ZumenAssetLoader } from "../drawing/assets";
 import type { ZumenEngineFactory } from "../drawing/engine";
 import { DrawingDocumentManager } from "../drawing/manager";
 import type { ViewCommand, WorkspaceViewState } from "../drawing/types";
+import { checkRenameDestination, statIfExists } from "../fs/destination";
 import { OpfsBackupStore } from "../fs/opfs-fs";
 import { extensionOf, isProtectedDrawingOrBimPath } from "../fs/paths";
 import { searchWorkspaceText } from "../fs/search";
 import type { Eol, TextEncoding, TextFormat } from "../fs/text-codec";
-import { type TextChangeRecord, WorkspaceConflictError, type WorkspaceFs } from "../fs/types";
+import {
+  type TextChangeRecord,
+  WorkspaceConflictError,
+  WorkspaceExistsError,
+  type WorkspaceFs,
+} from "../fs/types";
 import { parseSpreadsheetBytes } from "../sheet/reader";
 import { getTextChangeRecord, saveTextChangeRecord } from "../storage/idb";
 import { describeActionRequest, validateActionArgs } from "./action-args";
@@ -15,6 +21,7 @@ import {
   ACTION_LABELS,
   type ActionKind,
   type ActionProposal,
+  type ActionRequest,
   type Actor,
   OperationError,
 } from "./types";
@@ -96,14 +103,31 @@ export class BrowserKernel {
    * エージェント用: 境界操作（commit 分類）の確認の札を発行する。実行は行わない。
    * 引数は種別ごとに検証・正規化し、札に表示する明細と実行に使う値を同じものにする。
    */
-  proposeAction(params: { kind: ActionKind; summary: string; args: unknown }): ActionProposal {
+  async proposeAction(params: {
+    kind: ActionKind;
+    summary: string;
+    args: unknown;
+  }): Promise<ActionProposal> {
     const request = validateActionArgs(params.kind, params.args);
+    const details = describeActionRequest(request);
+    // 作成先・書き出し先・移動先に同名があるときは、札を出す時点で上書きになることを示す。
+    // 実行時にも改めて確かめる（札を出してから実行までの間に状況が変わりうるため）。
+    const occupied = await this.probeDestination(request);
+    if (occupied) {
+      details.push({
+        label: "注意",
+        value: occupied.overwritable
+          ? `「${occupied.path}」は既にあります。実行すると上書きの確認に進みます。`
+          : `「${occupied.path}」は既にあり、上書きできません。別の名前が必要です。`,
+        tone: "warn",
+      });
+    }
     const proposal: ActionProposal = {
       ...request,
       id: crypto.randomUUID(),
       title: ACTION_LABELS[request.kind],
       summary: params.summary,
-      details: describeActionRequest(request),
+      details,
       status: "pending",
       createdAt: Date.now(),
     };
@@ -112,9 +136,34 @@ export class BrowserKernel {
     return proposal;
   }
 
+  /** 作成先・書き出し先・移動先が既にふさがっているかを調べる（ふさがっていなければ null）。 */
+  private async probeDestination(request: ActionRequest): Promise<WorkspaceExistsError | null> {
+    switch (request.kind) {
+      case "create_drawing":
+      case "export_drawing": {
+        const dest =
+          request.kind === "create_drawing" ? request.params.path : request.params.targetPath;
+        const existing = await statIfExists(this.fs, dest);
+        return existing
+          ? new WorkspaceExistsError(dest, existing.kind, existing.kind === "file")
+          : null;
+      }
+      case "rename_entry":
+        try {
+          await checkRenameDestination(this.fs, request.params.path, request.params.to);
+          return null;
+        } catch (error) {
+          // 移動元が無いなどの問題は実行時に報告する。ここでは「既にある」だけを拾う。
+          return error instanceof WorkspaceExistsError ? error : null;
+        }
+      default:
+        return null;
+    }
+  }
+
   /**
    * 人間専用: 確認の札を実行する。
-   * `force` は、保存の競合が札に示された後に利用者が選んだ場合だけ受け付ける。
+   * `force`（上書きの強行）は、上書きになることが札に示された後に利用者が選んだ場合だけ受け付ける。
    */
   async executeAction(
     actor: Actor,
@@ -130,10 +179,10 @@ export class BrowserKernel {
       throw new OperationError("conflict", "この確認の札はすでに処理済みです。");
     }
     const force = options?.force === true;
-    if (force && !(action.kind === "save_drawing" && action.conflict === true)) {
+    if (force && !action.conflict) {
       throw new OperationError(
         "bad_request",
-        "競合を無視した上書きは、保存の競合が示された確認の札でだけ選べます。",
+        "上書きの強行は、上書きになることが示された確認の札でだけ選べます。",
       );
     }
 
@@ -142,10 +191,12 @@ export class BrowserKernel {
       switch (action.kind) {
         case "create_drawing": {
           const { path: target, unit } = action.params;
-          await this.drawings.createNewDxf(target, unit);
+          await this.drawings.createNewDxf(target, unit, { overwrite: force });
           this.viewBridge.notifyFileChanged(target);
           this.viewBridge.dispatchViewCommand({ type: "open", path: target });
-          resultMessage = `新規 DXF「${target}」を作成しました。`;
+          resultMessage = force
+            ? `既存の「${target}」を OPFS に控えてから、新規 DXF で置き換えました。`
+            : `新規 DXF「${target}」を作成しました。`;
           break;
         }
         case "save_drawing": {
@@ -159,9 +210,13 @@ export class BrowserKernel {
         }
         case "export_drawing": {
           const { path: source, targetPath: target, format } = action.params;
-          const out = await this.drawings.exportDrawing(source, target, format);
+          const out = await this.drawings.exportDrawing(source, target, format, {
+            overwrite: force,
+          });
           this.viewBridge.notifyFileChanged(out.targetPath);
-          resultMessage = `「${out.targetPath}」（${out.bytes.toLocaleString()} B）へ書き出しました。`;
+          resultMessage = force
+            ? `既存の「${out.targetPath}」を OPFS に控えてから、書き出し（${out.bytes.toLocaleString()} B）で置き換えました。`
+            : `「${out.targetPath}」（${out.bytes.toLocaleString()} B）へ書き出しました。`;
           break;
         }
         case "create_folder": {
@@ -173,9 +228,18 @@ export class BrowserKernel {
         }
         case "rename_entry": {
           const { path: from, to } = action.params;
-          await this.fs.renameEntry(from, to);
+          if (force) {
+            const existing = await statIfExists(this.fs, to);
+            if (existing?.kind === "file") {
+              const { bytes } = await this.fs.readBytes(to);
+              await this.backups.saveBackup(this.fs.id, to, bytes);
+            }
+          }
+          await this.fs.renameEntry(from, to, { overwrite: force });
           this.viewBridge.notifyFileChanged(to);
-          resultMessage = `「${from}」を「${to}」へ変更しました。`;
+          resultMessage = force
+            ? `既存の「${to}」を OPFS に控えてから、「${from}」で置き換えました。`
+            : `「${from}」を「${to}」へ変更しました。`;
           break;
         }
         case "delete_entry": {
@@ -216,7 +280,15 @@ export class BrowserKernel {
       if (action.kind === "save_drawing" && error instanceof WorkspaceConflictError) {
         // 競合は失敗として閉じず、札の上で利用者に選ばせる（黙って上書きも、黙って諦めもしない）。
         const message = `「${action.params.path}」は開いた後に外で変更されています。上書きすると、外で行われた変更は失われます。`;
-        action.conflict = true;
+        action.conflict = "changed_outside";
+        action.errorMessage = message;
+        this.emitActions();
+        throw new OperationError("conflict", message);
+      }
+      if (error instanceof WorkspaceExistsError && error.overwritable) {
+        // 同名のファイルがある。黙って上書きせず、札の上で利用者に選ばせる。
+        const message = `「${error.path}」は既にあります。上書きすると現在の内容は置き換わります（直前の内容は OPFS に控えます）。`;
+        action.conflict = "destination_exists";
         action.errorMessage = message;
         this.emitActions();
         throw new OperationError("conflict", message);

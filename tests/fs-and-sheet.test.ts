@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { findAvailablePath } from "../src/kernel/fs/destination";
+import { MemoryWorkspaceFs } from "../src/kernel/fs/opfs-fs";
 import { decodeTextBytes, encodeTextBytes, findSjisUnencodable } from "../src/kernel/fs/text-codec";
+import { WorkspaceExistsError } from "../src/kernel/fs/types";
 import { parseSpreadsheetBytes } from "../src/kernel/sheet/reader";
 
 test("UTF-8 / Shift_JIS / UTF-16LE の文字コード・BOM・改行を無損失で往復できる", () => {
@@ -150,3 +153,73 @@ async function buildMinimalXlsx(): Promise<Uint8Array> {
   }
   return out;
 }
+
+test("排他書き込みと名前変更は、同名の既存ファイル・フォルダーを黙って上書きしない", async () => {
+  const text = (s: string) => new TextEncoder().encode(s);
+  const read = async (fs: MemoryWorkspaceFs, p: string) =>
+    new TextDecoder().decode((await fs.readBytes(p)).bytes);
+  const fs = new MemoryWorkspaceFs({
+    "a.txt": "A",
+    "b.txt": "B",
+    "dir/c.txt": "C",
+    "other/d.txt": "D",
+  });
+
+  // 排他書き込み: 既存のファイル・フォルダーは拒否し、空いていれば作る
+  await assert.rejects(
+    () => fs.writeBytes("a.txt", text("X"), { create: true, exclusive: true }),
+    (e: unknown) => e instanceof WorkspaceExistsError && e.entryKind === "file" && e.overwritable,
+  );
+  await assert.rejects(
+    () => fs.writeBytes("dir", text("X"), { create: true, exclusive: true }),
+    (e: unknown) =>
+      e instanceof WorkspaceExistsError && e.entryKind === "directory" && !e.overwritable,
+  );
+  assert.equal(await read(fs, "a.txt"), "A");
+  await fs.writeBytes("new.txt", text("N"), { create: true, exclusive: true });
+  assert.equal(await read(fs, "new.txt"), "N");
+
+  // 名前変更: 既存ファイルへは明示的な上書き指定がなければ拒否し、両方とも元のまま残す
+  await assert.rejects(
+    () => fs.renameEntry("a.txt", "b.txt"),
+    (e: unknown) => e instanceof WorkspaceExistsError && e.overwritable,
+  );
+  assert.equal(await read(fs, "a.txt"), "A");
+  assert.equal(await read(fs, "b.txt"), "B");
+
+  // フォルダーが絡む場合は、上書き指定があっても混ぜ合わせない
+  for (const [from, to] of [
+    ["a.txt", "dir"],
+    ["dir", "other"],
+    ["dir", "b.txt"],
+  ] as const) {
+    await assert.rejects(
+      () => fs.renameEntry(from, to, { overwrite: true }),
+      (e: unknown) => e instanceof WorkspaceExistsError && !e.overwritable,
+      `混ぜ合わせ・置き換えが通りました: ${from} → ${to}`,
+    );
+  }
+  assert.equal(await read(fs, "dir/c.txt"), "C");
+  assert.equal(await read(fs, "other/d.txt"), "D");
+
+  // フォルダーを自分の配下へは移せない
+  await assert.rejects(() => fs.renameEntry("dir", "dir/sub"), /その中の/);
+
+  // 利用者が選んだ場合だけ、ファイルからファイルへ上書きできる
+  await fs.renameEntry("a.txt", "b.txt", { overwrite: true });
+  assert.equal(await fs.exists("a.txt"), false);
+  assert.equal(await read(fs, "b.txt"), "A");
+
+  // 空いている移動先へは従来どおり移せる
+  await fs.renameEntry("dir", "moved");
+  assert.equal(await read(fs, "moved/c.txt"), "C");
+  assert.equal(await fs.exists("dir"), false);
+
+  // 別名の決定: 空いていればそのまま、ふさがっていれば連番を付ける
+  assert.equal(await findAvailablePath(fs, "free.dxf"), "free.dxf");
+  assert.equal(await findAvailablePath(fs, "b.txt"), "b-2.txt");
+  await fs.writeBytes("b-2.txt", text("B2"), { create: true });
+  assert.equal(await findAvailablePath(fs, "b.txt"), "b-3.txt");
+  assert.equal(await findAvailablePath(fs, "moved/c.txt"), "moved/c-2.txt");
+  assert.equal(await findAvailablePath(fs, "moved"), "moved-2");
+});

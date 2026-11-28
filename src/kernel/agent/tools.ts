@@ -624,7 +624,7 @@ export function createBrowserAgentTools(kernel: BrowserKernel, callbacks: AgentT
       }),
       execute: async (input) => {
         try {
-          const proposal = kernel.proposeAction({
+          const proposal = await kernel.proposeAction({
             kind: input.kind,
             summary: input.summary,
             args: input.args,

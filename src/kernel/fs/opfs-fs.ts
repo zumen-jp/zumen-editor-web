@@ -1,3 +1,4 @@
+import { assertDestinationFree, checkRenameDestination } from "./destination";
 import { HandleWorkspaceFs } from "./fsa-fs";
 import { normalizeRelativePath } from "./paths";
 import { decodeTextBytes, encodeTextBytes, MAX_TEXT_BYTES, type TextFormat } from "./text-codec";
@@ -239,9 +240,12 @@ export class MemoryWorkspaceFs implements WorkspaceFs {
   async writeBytes(
     relativePath: string,
     bytes: Uint8Array,
-    options?: { expectedVersion?: string; create?: boolean },
+    options?: { expectedVersion?: string; create?: boolean; exclusive?: boolean },
   ): Promise<FileStatInfo> {
     const p = normalizeRelativePath(relativePath);
+    if (options?.exclusive) {
+      await assertDestinationFree(this, p);
+    }
     if (options?.expectedVersion) {
       const current = await this.stat(p);
       if (current.version !== options.expectedVersion) {
@@ -294,10 +298,15 @@ export class MemoryWorkspaceFs implements WorkspaceFs {
     }
   }
 
-  async renameEntry(fromPath: string, toPath: string): Promise<void> {
+  async renameEntry(
+    fromPath: string,
+    toPath: string,
+    options?: { overwrite?: boolean },
+  ): Promise<void> {
     const from = normalizeRelativePath(fromPath);
     const to = normalizeRelativePath(toPath);
     if (from === to) return;
+    await checkRenameDestination(this, from, to, options);
     const file = this.files.get(from);
     if (file) {
       this.ensureParentDirs(to);

@@ -476,7 +476,7 @@ function ToolCard({
           {(action.details ?? []).length > 0 && (
             <dl className="action-details">
               {action.details.map((d) => (
-                <div key={d.label}>
+                <div key={d.label} className={d.tone === "warn" ? "warn" : undefined}>
                   <dt>{d.label}</dt>
                   <dd>{d.value}</dd>
                 </div>
@@ -515,7 +515,11 @@ function ToolCard({
                     onClick={() => onExecuteAction(action.id, { force: true })}
                   >
                     <AlertCircle size={13} />
-                    <span>外の変更を破棄して上書き</span>
+                    <span>
+                      {action.conflict === "destination_exists"
+                        ? "控えを取って上書き"
+                        : "外の変更を破棄して上書き"}
+                    </span>
                   </button>
                 </>
               ) : (

@@ -30,6 +30,7 @@ import type {
   SelectionAttachment,
   ViewCommand,
 } from "@/kernel/drawing/types";
+import { findAvailablePath } from "@/kernel/fs/destination";
 import {
   ensureHandleReadWritePermission,
   HandleWorkspaceFs,
@@ -39,7 +40,7 @@ import {
 import { openOpfsWorkspace } from "@/kernel/fs/opfs-fs";
 import { classifyFileKind, normalizeRelativePath } from "@/kernel/fs/paths";
 import type { TextFormat } from "@/kernel/fs/text-codec";
-import type { WorkspaceEntry, WorkspaceFs } from "@/kernel/fs/types";
+import { type WorkspaceEntry, WorkspaceExistsError, type WorkspaceFs } from "@/kernel/fs/types";
 import { BrowserKernel } from "@/kernel/operations/kernel";
 import type { ActionProposal } from "@/kernel/operations/types";
 import type { ParsedSpreadsheet } from "@/kernel/sheet/reader";
@@ -488,14 +489,32 @@ export function Workbench() {
   const handleCreateSampleDxf = async () => {
     if (!kernel) return;
     const files = buildSampleWorkspaceFiles();
-    for (const [relPath, bytes] of Object.entries(files)) {
-      await kernel.fs.writeBytes(relPath, bytes, { create: true });
+    // 同名のファイルが既にあるときは上書きしない（利用者が手を入れたサンプルを消さない）。
+    const created: string[] = [];
+    const kept: string[] = [];
+    try {
+      for (const [relPath, bytes] of Object.entries(files)) {
+        try {
+          await kernel.fs.writeBytes(relPath, bytes, { create: true, exclusive: true });
+          created.push(relPath);
+        } catch (err) {
+          if (!(err instanceof WorkspaceExistsError)) throw err;
+          kept.push(relPath);
+        }
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "サンプルを作成できませんでした。");
+      return;
+    } finally {
+      await refreshFiles(kernel);
     }
-    await refreshFiles(kernel);
     await openFileTab(kernel, SAMPLE_DRAWING_PATH);
-    notify(
-      `サンプル一式（${Object.keys(files).join("・")}）を作成し、${SAMPLE_DRAWING_PATH} を開きました。`,
-    );
+    const parts: string[] = [];
+    if (created.length > 0) parts.push(`サンプル（${created.join("・")}）を作成しました。`);
+    if (kept.length > 0) {
+      parts.push(`既にあるため上書きしませんでした: ${kept.join("・")}。`);
+    }
+    notify(`${parts.join(" ")} ${SAMPLE_DRAWING_PATH} を開きました。`);
   };
 
   const handleDropFiles = async (e: React.DragEvent) => {
@@ -504,18 +523,31 @@ export function Workbench() {
     const dropped = Array.from(e.dataTransfer.files);
     if (dropped.length === 0) return;
     let firstPath: string | null = null;
+    // 同名のファイルが既にあるときは上書きせず、別名で取り込んでそのことを知らせる。
+    const renamed: string[] = [];
+    const failed: string[] = [];
     for (const file of dropped) {
       try {
-        const rel = normalizeRelativePath(file.name);
+        const wanted = normalizeRelativePath(file.name);
+        const rel = await findAvailablePath(kernel.fs, wanted);
         const bytes = new Uint8Array(await file.arrayBuffer());
-        await kernel.fs.writeBytes(rel, bytes, { create: true });
+        await kernel.fs.writeBytes(rel, bytes, { create: true, exclusive: true });
+        if (rel !== wanted) renamed.push(`${wanted} → ${rel}`);
         firstPath ??= rel;
       } catch (err) {
-        notify(err instanceof Error ? err.message : `${file.name} を取り込めませんでした。`);
+        failed.push(
+          `${file.name}（${err instanceof Error ? err.message : "取り込めませんでした"}）`,
+        );
       }
     }
     await refreshFiles(kernel);
     if (firstPath) await openFileTab(kernel, firstPath);
+    const parts: string[] = [];
+    if (renamed.length > 0) {
+      parts.push(`同名のファイルがあるため別名で取り込みました: ${renamed.join("、")}。`);
+    }
+    if (failed.length > 0) parts.push(`取り込めませんでした: ${failed.join("、")}。`);
+    if (parts.length > 0) notify(parts.join(" "));
   };
 
   const handleSaveActive = async () => {
@@ -552,8 +584,9 @@ export function Workbench() {
   const handleExportDrawing = async (format: "dxf" | "svg" | "png") => {
     if (!kernel || !activePath) return;
     const stem = activePath.replace(/\.[^.]+$/, "");
-    const target = `${stem}-export.${format}`;
     try {
+      // 前回の書き出しを上書きしないよう、空いている名前（-export、-export-2…）を使う。
+      const target = await findAvailablePath(kernel.fs, `${stem}-export.${format}`);
       const out = await kernel.drawings.exportDrawing(activePath, target, format);
       await refreshFiles(kernel);
       notify(`「${out.targetPath}」（${out.bytes.toLocaleString()} B）へ書き出しました。`);

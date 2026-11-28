@@ -43,8 +43,15 @@ export type ActionRequest = {
   [K in ActionKind]: { kind: K; params: ActionParamsByKind[K] };
 }[ActionKind];
 
-/** 札に表示する実行内容の 1 行。 */
-export type ActionDetail = { label: string; value: string };
+/** 札に表示する実行内容の 1 行。`tone: "warn"` は上書きなどの注意書き。 */
+export type ActionDetail = { label: string; value: string; tone?: "warn" };
+
+/**
+ * 札が利用者の判断を待っている理由。
+ * - changed_outside: 保存先が、開いた後に外で変更されている。
+ * - destination_exists: 作成先・書き出し先・移動先に同名のファイルが既にある。
+ */
+export type ActionConflict = "changed_outside" | "destination_exists";
 
 export type ActionProposal = ActionRequest & {
   id: string;
@@ -54,8 +61,8 @@ export type ActionProposal = ActionRequest & {
   /** 実行時に使う値からカーネルが組み立てた表示用の明細。 */
   details: ActionDetail[];
   status: ActionProposalStatus;
-  /** 保存先が外で変更されており、利用者の判断を待っている。 */
-  conflict?: boolean;
+  /** 上書きになるため、利用者の判断を待っている。 */
+  conflict?: ActionConflict;
   createdAt: number;
   resultMessage?: string;
   errorMessage?: string;

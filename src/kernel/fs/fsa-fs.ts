@@ -1,3 +1,4 @@
+import { assertDestinationFree, checkRenameDestination } from "./destination";
 import { normalizeRelativePath, parentDirOf, splitPathSegments } from "./paths";
 import { decodeTextBytes, encodeTextBytes, MAX_TEXT_BYTES, type TextFormat } from "./text-codec";
 import {
@@ -7,6 +8,7 @@ import {
   type WorkspaceEntry,
   type WorkspaceFs,
   WorkspaceNotFoundError,
+  WorkspacePartialMoveError,
 } from "./types";
 
 // Chrome 133+ FileSystemObserver の最小型定義
@@ -207,9 +209,12 @@ export class HandleWorkspaceFs implements WorkspaceFs {
   async writeBytes(
     relativePath: string,
     bytes: Uint8Array,
-    options?: { expectedVersion?: string; create?: boolean },
+    options?: { expectedVersion?: string; create?: boolean; exclusive?: boolean },
   ): Promise<FileStatInfo> {
     const normalized = normalizeRelativePath(relativePath);
+    if (options?.exclusive) {
+      await assertDestinationFree(this, normalized);
+    }
     if (options?.expectedVersion) {
       const current = await this.stat(normalized);
       if (current.version !== options.expectedVersion) {
@@ -272,20 +277,46 @@ export class HandleWorkspaceFs implements WorkspaceFs {
     await dir.removeEntry(name, { recursive: true });
   }
 
-  async renameEntry(fromPath: string, toPath: string): Promise<void> {
+  async renameEntry(
+    fromPath: string,
+    toPath: string,
+    options?: { overwrite?: boolean },
+  ): Promise<void> {
     const from = normalizeRelativePath(fromPath);
     const to = normalizeRelativePath(toPath);
     if (from === to) return;
-    const info = await this.stat(from);
-    if (info.kind === "file") {
-      const { bytes } = await this.readBytes(from);
-      await this.writeBytes(to, bytes, { create: true });
-      await this.deleteEntry(from);
-      return;
+    const { fromKind, replacesFile } = await checkRenameDestination(this, from, to, options);
+
+    if (replacesFile) {
+      // 大文字・小文字を区別しないファイルシステムでは、別名に見えて同じ実体を指すことがある。
+      // そのままコピー→元削除を行うとファイル自体が消えるため、必ず拒否する。
+      const [fromHandle, toHandle] = await Promise.all([
+        this.resolveFile(from, false),
+        this.resolveFile(to, false),
+      ]);
+      if (await fromHandle.isSameEntry(toHandle)) {
+        throw new Error(
+          `「${from}」と「${to}」は同じファイルを指しています（大文字・小文字だけの変更には対応していません）。`,
+        );
+      }
     }
-    // ディレクトリは Chrome の move 非対応環境でも動く再帰コピー＋削除で安全に扱う。
-    await this.copyDirRecursive(from, to);
-    await this.deleteEntry(from);
+
+    // Chrome の move 非対応環境でも動くよう、コピー → 元の削除で行う。途中の失敗は状態を添えて報告する。
+    try {
+      if (fromKind === "file") {
+        const { bytes } = await this.readBytes(from);
+        await this.writeBytes(to, bytes, { create: true });
+      } else {
+        await this.copyDirRecursive(from, to);
+      }
+    } catch (error) {
+      throw new WorkspacePartialMoveError(from, to, "copy", error);
+    }
+    try {
+      await this.deleteEntry(from);
+    } catch (error) {
+      throw new WorkspacePartialMoveError(from, to, "delete", error);
+    }
   }
 
   private async copyDirRecursive(fromDir: string, toDir: string): Promise<void> {

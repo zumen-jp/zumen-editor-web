@@ -422,6 +422,16 @@ button:disabled {
   word-break: break-all;
 }
 
+.action-details > .warn,
+.action-details > .warn dt {
+  color: #b45309;
+}
+
+.action-details > .warn dd {
+  font-family: inherit;
+  word-break: break-word;
+}
+
 .action-agent-note {
   margin: 6px 0 0;
   line-height: 1.5;

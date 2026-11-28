@@ -11,6 +11,7 @@ import {
   SAMPLE_SCHEDULE_PATH,
 } from "../src/kernel/drawing/sample-dxf";
 import { MemoryWorkspaceFs } from "../src/kernel/fs/opfs-fs";
+import { WorkspaceExistsError } from "../src/kernel/fs/types";
 import { BrowserKernel } from "../src/kernel/operations/kernel";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -144,7 +145,7 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
     assert.equal(redone.hash, applied.hash);
 
     // エージェントは action_propose の実行を拒否されること
-    const saveCard = kernel.proposeAction({
+    const saveCard = await kernel.proposeAction({
       kind: "save_drawing",
       summary: `${SAMPLE_DRAWING_PATH} を保存`,
       args: { path: SAMPLE_DRAWING_PATH },
@@ -160,7 +161,7 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
 
     // 8. 確認の札: 実引数の明細・force の拒否・保存の競合は利用者だけが上書きを選べる
     assert.deepEqual(saveCard.details, [{ label: "上書き先", value: SAMPLE_DRAWING_PATH }]);
-    assert.throws(
+    await assert.rejects(
       () =>
         kernel.proposeAction({
           kind: "save_drawing",
@@ -170,7 +171,7 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
       /force は指定できません/,
     );
 
-    const conflictCard = kernel.proposeAction({
+    const conflictCard = await kernel.proposeAction({
       kind: "save_drawing",
       summary: "保存",
       args: { path: SAMPLE_DRAWING_PATH },
@@ -178,7 +179,7 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
     // 競合が示される前は、利用者であっても force を選べない
     await assert.rejects(
       () => kernel.executeAction("human", conflictCard.id, { force: true }),
-      /競合が示された確認の札でだけ/,
+      /上書きになることが示された確認の札でだけ/,
     );
 
     // 外部アプリによる書き換えを模擬する（内容は同じでも版が変わる）
@@ -190,7 +191,7 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
       /外で変更されています/,
     );
     assert.equal(conflictCard.status, "pending", "競合では札を閉じず、利用者の判断を待つ");
-    assert.equal(conflictCard.conflict, true);
+    assert.equal(conflictCard.conflict, "changed_outside");
     assert.match(conflictCard.errorMessage ?? "", /外で行われた変更は失われます/);
 
     await assert.rejects(() => kernel.executeAction("agent", conflictCard.id, { force: true }));
@@ -201,6 +202,86 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
     assert.equal(forced.conflict, undefined);
     assert.equal(forced.errorMessage, undefined);
     assert.match(forced.resultMessage ?? "", /外での変更を破棄して/);
+
+    // 9. 書き出し・新規作成は、同名の既存ファイルを黙って上書きしない
+    const exportTarget = "書き出し/plan.svg";
+    const firstExport = await kernel.proposeAction({
+      kind: "export_drawing",
+      summary: "SVG を書き出す",
+      args: { path: SAMPLE_DRAWING_PATH, targetPath: exportTarget, format: "svg" },
+    });
+    assert.equal(
+      firstExport.details.some((d) => d.tone === "warn"),
+      false,
+      "空いている書き出し先には注意書きを出さない",
+    );
+    await kernel.executeAction("human", firstExport.id);
+    const exportedOnce = (await memFs.readBytes(exportTarget)).bytes;
+    assert.ok(exportedOnce.byteLength > 0);
+
+    // 利用者が手を入れた既存ファイルを模擬する
+    const userEdited = new TextEncoder().encode("利用者が編集した内容");
+    await memFs.writeBytes(exportTarget, userEdited);
+
+    const secondExport = await kernel.proposeAction({
+      kind: "export_drawing",
+      summary: "SVG を書き出す",
+      args: { path: SAMPLE_DRAWING_PATH, targetPath: exportTarget, format: "svg" },
+    });
+    assert.deepEqual(secondExport.details.at(-1), {
+      label: "注意",
+      value: `「${exportTarget}」は既にあります。実行すると上書きの確認に進みます。`,
+      tone: "warn",
+    });
+    await assert.rejects(() => kernel.executeAction("human", secondExport.id), /既にあります/);
+    assert.equal(secondExport.status, "pending");
+    assert.equal(secondExport.conflict, "destination_exists");
+    assert.deepEqual(
+      (await memFs.readBytes(exportTarget)).bytes,
+      userEdited,
+      "確認なしでは既存ファイルに触れない",
+    );
+
+    const overwritten = await kernel.executeAction("human", secondExport.id, { force: true });
+    assert.equal(overwritten.status, "executed");
+    assert.match(overwritten.resultMessage ?? "", /控えてから/);
+    assert.notDeepEqual((await memFs.readBytes(exportTarget)).bytes, userEdited);
+
+    // 人の操作（画面の書き出し）も既定では上書きしない
+    await assert.rejects(
+      () => kernel.drawings.exportDrawing(SAMPLE_DRAWING_PATH, exportTarget, "svg"),
+      WorkspaceExistsError,
+    );
+    await assert.rejects(
+      () => kernel.drawings.exportDrawing(SAMPLE_DRAWING_PATH, SAMPLE_DRAWING_PATH, "dxf"),
+      /同じパス/,
+    );
+
+    // 既存の図面と同じパスへの新規作成で、図面が空の DXF に置き換わらない
+    const beforeCreate = (await memFs.readBytes(SAMPLE_DRAWING_PATH)).bytes;
+    const createCard = await kernel.proposeAction({
+      kind: "create_drawing",
+      summary: "新しい図面を作る",
+      args: { path: SAMPLE_DRAWING_PATH },
+    });
+    assert.equal(createCard.details.at(-1)?.tone, "warn");
+    await assert.rejects(() => kernel.executeAction("human", createCard.id), /既にあります/);
+    assert.equal(createCard.conflict, "destination_exists");
+    assert.deepEqual((await memFs.readBytes(SAMPLE_DRAWING_PATH)).bytes, beforeCreate);
+    kernel.dismissAction("human", createCard.id);
+    assert.equal(createCard.status, "dismissed");
+
+    // フォルダーと同名の書き出し先は、上書きの選択肢を出さずに失敗として閉じる
+    await memFs.mkdir("out.svg");
+    const dirCard = await kernel.proposeAction({
+      kind: "export_drawing",
+      summary: "SVG を書き出す",
+      args: { path: SAMPLE_DRAWING_PATH, targetPath: "out.svg", format: "svg" },
+    });
+    assert.match(dirCard.details.at(-1)?.value ?? "", /上書きできません/);
+    await assert.rejects(() => kernel.executeAction("human", dirCard.id), /既にあるフォルダー/);
+    assert.equal(dirCard.status, "failed");
+    assert.equal(dirCard.conflict, undefined);
   } finally {
     await kernel.dispose();
   }

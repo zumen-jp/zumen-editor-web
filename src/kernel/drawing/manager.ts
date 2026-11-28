@@ -10,9 +10,10 @@ import type {
   MeasureTarget,
   TablesResult,
 } from "@zumen-jp/zumen";
+import { assertDestinationFree, statIfExists } from "../fs/destination";
 import { OpfsBackupStore } from "../fs/opfs-fs";
 import { baseNameOf, isDrawingPath, normalizeRelativePath } from "../fs/paths";
-import type { WorkspaceFs } from "../fs/types";
+import { WorkspaceExistsError, type WorkspaceFs } from "../fs/types";
 import { resolveProfileChain, type ZumenAssetLoader } from "./assets";
 import type { ZumenEngineFactory, ZumenSessionHandle } from "./engine";
 import { recompressPng } from "./png";
@@ -872,15 +873,51 @@ export class DrawingDocumentManager {
     });
   }
 
-  /** 人間専用: DXF / SVG / PNG 形式で別ファイルへ書き出す。 */
+  /**
+   * 新しいファイルとして書き込む。同名が既にあれば `WorkspaceExistsError` で拒否する。
+   * `overwrite` は利用者が上書きを選んだ場合だけ渡す。直前の内容を OPFS に控えてから置き換える。
+   */
+  private async writeNewFile(
+    targetPath: string,
+    bytes: Uint8Array,
+    options?: { overwrite?: boolean },
+  ): Promise<void> {
+    if (!options?.overwrite) {
+      await this.fs.writeBytes(targetPath, bytes, { create: true, exclusive: true });
+      return;
+    }
+    const existing = await statIfExists(this.fs, targetPath);
+    if (existing?.kind === "directory") {
+      throw new WorkspaceExistsError(targetPath, "directory", false);
+    }
+    if (existing) {
+      const open = this.docs.get(targetPath);
+      if (open && this.isDirty(open)) {
+        throw new Error(
+          `「${targetPath}」は未保存の変更がある図面として開かれているため、上書きできません。先に保存するか変更を取り消してください。`,
+        );
+      }
+      const { bytes: previous } = await this.fs.readBytes(targetPath);
+      await this.backups.saveBackup(this.fs.id, targetPath, previous);
+    }
+    await this.fs.writeBytes(targetPath, bytes, { create: true });
+  }
+
+  /** 人間専用: DXF / SVG / PNG 形式で別ファイルへ書き出す。既存の同名ファイルは黙って上書きしない。 */
   async exportDrawing(
     rawPath: string,
     targetRawPath: string,
     format: "dxf" | "svg" | "png",
+    options?: { overwrite?: boolean },
   ): Promise<{ targetPath: string; bytes: number }> {
     const entry = await this.requireOpen(rawPath);
     const targetPath = normalizeRelativePath(targetRawPath);
+    if (targetPath === entry.path) {
+      throw new Error("書き出し先に元の図面と同じパスは指定できません。");
+    }
     return this.enqueue(entry, async () => {
+      // 変換・描画の前に確かめ、既存の同名ファイルがあれば重い処理をせずに知らせる。
+      if (!options?.overwrite) await assertDestinationFree(this.fs, targetPath);
       let outBytes: Uint8Array;
       if (format === "dxf") {
         const res = await entry.session.call(
@@ -934,17 +971,19 @@ export class DrawingDocumentManager {
         if (!blob) throw new Error(`${format.toUpperCase()} 書き出しに失敗しました。`);
         outBytes = format === "png" ? await recompressPng(blob) : blob;
       }
-      await this.fs.writeBytes(targetPath, outBytes, { create: true });
+      await this.writeNewFile(targetPath, outBytes, options);
       return { targetPath, bytes: outBytes.byteLength };
     });
   }
 
-  /** 人間専用: 新規の空 DXF を作成して保存する。 */
+  /** 人間専用: 新規の空 DXF を作成して保存する。既存の同名ファイルは黙って上書きしない。 */
   async createNewDxf(
     targetRawPath: string,
     unit: "millimeter" | "meter" = "millimeter",
+    options?: { overwrite?: boolean },
   ): Promise<string> {
     const targetPath = normalizeRelativePath(targetRawPath);
+    if (!options?.overwrite) await assertDestinationFree(this.fs, targetPath);
     const session = await this.engineFactory.createSession();
     try {
       const res = await session.call(
@@ -960,7 +999,7 @@ export class DrawingDocumentManager {
       );
       const blob = res.blobs[0];
       if (!blob) throw new Error("新規 DXF を作成できませんでした。");
-      await this.fs.writeBytes(targetPath, blob, { create: true });
+      await this.writeNewFile(targetPath, blob, options);
       return targetPath;
     } finally {
       await session.terminate().catch(() => undefined);

@@ -3,8 +3,10 @@ import test from "node:test";
 import type { AgentInputItem } from "@openai/agents";
 import { pruneOldImagesFromInputItems } from "../src/kernel/agent/compaction";
 import { AGENT_TOOL_NAMES } from "../src/kernel/agent/tools";
+import { MemoryWorkspaceFs } from "../src/kernel/fs/opfs-fs";
 import { describeActionRequest, validateActionArgs } from "../src/kernel/operations/action-args";
 import { guardTextWriteTarget, guardWorkspacePath } from "../src/kernel/operations/guard";
+import { BrowserKernel } from "../src/kernel/operations/kernel";
 import { checkOperationSymmetry } from "../src/kernel/operations/ledger";
 import { ACTION_KINDS, type ActionKind, OperationError } from "../src/kernel/operations/types";
 
@@ -125,6 +127,72 @@ test("確認の札は force・未知のキー・不正な値を札を出す前�
       `拒否すべき引数が通りました: ${kind} ${JSON.stringify(args)}`,
     );
   }
+});
+
+test("名前変更の札は、移動先の既存ファイルを利用者の選択なしに上書きしない", async () => {
+  const memFs = new MemoryWorkspaceFs({
+    "仕上表.csv": "新しい版",
+    "保管/仕上表.csv": "古い版",
+    "図面/a.txt": "A",
+  });
+  const unused = () => Promise.reject(new Error("このテストでは図面エンジンを使わない"));
+  const kernel = new BrowserKernel({
+    fs: memFs,
+    engineFactory: { createSession: unused },
+    assets: { loadCatalogBytes: unused, listProfiles: unused },
+  });
+  const read = async (p: string) => new TextDecoder().decode((await memFs.readBytes(p)).bytes);
+
+  const card = await kernel.proposeAction({
+    kind: "rename_entry",
+    summary: "保管フォルダーへ移す",
+    args: { path: "仕上表.csv", to: "保管/仕上表.csv" },
+  });
+  assert.deepEqual(card.details, [
+    { label: "変更前", value: "仕上表.csv" },
+    { label: "変更後", value: "保管/仕上表.csv" },
+    {
+      label: "注意",
+      value: "「保管/仕上表.csv」は既にあります。実行すると上書きの確認に進みます。",
+      tone: "warn",
+    },
+  ]);
+
+  await assert.rejects(() => kernel.executeAction("human", card.id), /既にあります/);
+  assert.equal(card.status, "pending");
+  assert.equal(card.conflict, "destination_exists");
+  assert.equal(await read("仕上表.csv"), "新しい版");
+  assert.equal(await read("保管/仕上表.csv"), "古い版");
+
+  // 上書きを選べるのは利用者だけ
+  await assert.rejects(() => kernel.executeAction("agent", card.id, { force: true }));
+  assert.equal(await read("保管/仕上表.csv"), "古い版");
+
+  const done = await kernel.executeAction("human", card.id, { force: true });
+  assert.equal(done.status, "executed");
+  assert.equal(await memFs.exists("仕上表.csv"), false);
+  assert.equal(await read("保管/仕上表.csv"), "新しい版");
+
+  // 既存フォルダーへの移動は混ぜ合わせず、上書きの選択肢も出さない
+  const intoDir = await kernel.proposeAction({
+    kind: "rename_entry",
+    summary: "フォルダー名を変える",
+    args: { path: "図面", to: "保管" },
+  });
+  assert.match(intoDir.details.at(-1)?.value ?? "", /上書きできません/);
+  await assert.rejects(() => kernel.executeAction("human", intoDir.id), /既にあるフォルダー/);
+  assert.equal(intoDir.status, "failed");
+  assert.equal(await read("図面/a.txt"), "A");
+
+  // 空いている移動先には注意書きを出さず、そのまま実行できる
+  const free = await kernel.proposeAction({
+    kind: "rename_entry",
+    summary: "名前を変える",
+    args: { path: "図面/a.txt", to: "図面/b.txt" },
+  });
+  assert.equal(free.details.length, 2);
+  await kernel.executeAction("human", free.id);
+  assert.equal(await read("図面/b.txt"), "A");
 });
 
 test("store: false 向け画像プルーニングが直近 2 枚を残し古い画像を要約へ置換する", () => {

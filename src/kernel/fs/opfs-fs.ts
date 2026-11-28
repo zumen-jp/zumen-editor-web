@@ -1,3 +1,4 @@
+import { type BackupEntryInfo, BackupError, type BackupStore } from "./backup";
 import { assertDestinationFree, checkRenameDestination } from "./destination";
 import { HandleWorkspaceFs } from "./fsa-fs";
 import { normalizeRelativePath } from "./paths";
@@ -28,57 +29,72 @@ export async function openOpfsWorkspace(): Promise<HandleWorkspaceFs> {
   });
 }
 
-export type BackupEntryInfo = {
-  id: string;
-  createdAt: number;
-  size: number;
-};
+/**
+ * あるファイルの控えを置くフォルダーを開く。
+ * 作業フォルダーとパスの区切りをそのままフォルダー階層にし、名前を丸めない
+ * （日本語名を記号へ置き換えると、別のファイルの控えが同じ場所に混ざり、世代の上限で押し出される）。
+ * パスの各部分は「=」を前置したフォルダーにして、数字で始まる世代ファイルと区別する。
+ */
+async function openBackupDir(
+  workspaceId: string,
+  relativePath: string,
+  create: boolean,
+): Promise<FileSystemDirectoryHandle> {
+  const root = await navigator.storage.getDirectory();
+  let dir = await root.getDirectoryHandle(OPFS_BACKUP_DIR, { create });
+  dir = await dir.getDirectoryHandle(encodeURIComponent(workspaceId), { create });
+  for (const segment of normalizeRelativePath(relativePath).split("/")) {
+    dir = await dir.getDirectoryHandle(`=${segment}`, { create });
+  }
+  return dir;
+}
 
-function sanitizeBackupKey(workspaceId: string, relativePath: string): string {
-  const combined = `${workspaceId}__${normalizeRelativePath(relativePath)}`;
-  return combined.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 180);
+function describeBackupFailure(error: unknown): string {
+  const name = (error as { name?: unknown } | null)?.name;
+  if (name === "QuotaExceededError") return "ブラウザーの保存領域の空き容量が足りません";
+  if (name === "NotAllowedError" || name === "SecurityError") {
+    return "ブラウザーの保存領域（OPFS）への書き込みが許可されていません";
+  }
+  const detail = error instanceof Error && error.message ? `（${error.message}）` : "";
+  return `ブラウザーの保存領域（OPFS）へ書き込めませんでした${detail}`;
 }
 
 /**
  * 図面上書き保存・削除前の直前ファイルを OPFS に最大 20 世代保存する控えストア。
+ * 保存できなかった場合は握りつぶさず `BackupError` を投げる。
  */
-export class OpfsBackupStore {
+export class OpfsBackupStore implements BackupStore {
   async saveBackup(
     workspaceId: string,
     relativePath: string,
     bytes: Uint8Array,
-  ): Promise<BackupEntryInfo | null> {
-    if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return null;
+  ): Promise<BackupEntryInfo> {
+    if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) {
+      throw new BackupError("このブラウザーでは控えの保存先（OPFS）を使えません");
+    }
+    let keyDir: FileSystemDirectoryHandle | null = null;
+    const ts = Date.now();
+    const id = `${ts}-${crypto.randomUUID().slice(0, 8)}`;
     try {
-      const root = await navigator.storage.getDirectory();
-      const backupsRoot = await root.getDirectoryHandle(OPFS_BACKUP_DIR, { create: true });
-      const keyDir = await backupsRoot.getDirectoryHandle(
-        sanitizeBackupKey(workspaceId, relativePath),
-        { create: true },
-      );
-      const ts = Date.now();
-      const id = `${ts}-${crypto.randomUUID().slice(0, 8)}`;
+      keyDir = await openBackupDir(workspaceId, relativePath, true);
       const fh = await keyDir.getFileHandle(id, { create: true });
       const writable = await fh.createWritable();
       await writable.write(bytes as unknown as BufferSource);
       await writable.close();
-
-      await this.prune(keyDir);
-      return { id, createdAt: ts, size: bytes.byteLength };
-    } catch {
-      return null;
+    } catch (error) {
+      // 書きかけの空ファイルを、控えとして残さない。
+      await keyDir?.removeEntry(id).catch(() => undefined);
+      throw new BackupError(describeBackupFailure(error));
     }
+    // 古い世代の整理に失敗しても、今回の控えは保存できている。
+    await this.prune(keyDir).catch(() => undefined);
+    return { id, createdAt: ts, size: bytes.byteLength };
   }
 
   async listBackups(workspaceId: string, relativePath: string): Promise<BackupEntryInfo[]> {
     if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return [];
     try {
-      const root = await navigator.storage.getDirectory();
-      const backupsRoot = await root.getDirectoryHandle(OPFS_BACKUP_DIR, { create: false });
-      const keyDir = await backupsRoot.getDirectoryHandle(
-        sanitizeBackupKey(workspaceId, relativePath),
-        { create: false },
-      );
+      const keyDir = await openBackupDir(workspaceId, relativePath, false);
       const out: BackupEntryInfo[] = [];
       const iterable = keyDir as FileSystemDirectoryHandle & {
         entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
@@ -107,12 +123,7 @@ export class OpfsBackupStore {
   ): Promise<Uint8Array | null> {
     if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return null;
     try {
-      const root = await navigator.storage.getDirectory();
-      const backupsRoot = await root.getDirectoryHandle(OPFS_BACKUP_DIR, { create: false });
-      const keyDir = await backupsRoot.getDirectoryHandle(
-        sanitizeBackupKey(workspaceId, relativePath),
-        { create: false },
-      );
+      const keyDir = await openBackupDir(workspaceId, relativePath, false);
       const fh = await keyDir.getFileHandle(backupId, { create: false });
       const file = await fh.getFile();
       return new Uint8Array(await file.arrayBuffer());

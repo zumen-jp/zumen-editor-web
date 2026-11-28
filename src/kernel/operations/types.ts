@@ -50,8 +50,9 @@ export type ActionDetail = { label: string; value: string; tone?: "warn" };
  * 札が利用者の判断を待っている理由。
  * - changed_outside: 保存先が、開いた後に外で変更されている。
  * - destination_exists: 作成先・書き出し先・移動先に同名のファイルが既にある。
+ * - backup_failed: 上書き・削除の前に取る控えを保存できなかった。
  */
-export type ActionConflict = "changed_outside" | "destination_exists";
+export type ActionConflict = "changed_outside" | "destination_exists" | "backup_failed";
 
 export type ActionProposal = ActionRequest & {
   id: string;
@@ -61,7 +62,7 @@ export type ActionProposal = ActionRequest & {
   /** 実行時に使う値からカーネルが組み立てた表示用の明細。 */
   details: ActionDetail[];
   status: ActionProposalStatus;
-  /** 上書きになるため、利用者の判断を待っている。 */
+  /** 上書きになる・控えを取れないなどの理由で、利用者の判断を待っている。 */
   conflict?: ActionConflict;
   createdAt: number;
   resultMessage?: string;

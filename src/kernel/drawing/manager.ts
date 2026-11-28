@@ -10,10 +10,11 @@ import type {
   MeasureTarget,
   TablesResult,
 } from "@zumen-jp/zumen";
+import type { BackupStore } from "../fs/backup";
 import { assertDestinationFree, statIfExists } from "../fs/destination";
 import { OpfsBackupStore } from "../fs/opfs-fs";
 import { baseNameOf, isDrawingPath, normalizeRelativePath } from "../fs/paths";
-import { WorkspaceExistsError, type WorkspaceFs } from "../fs/types";
+import { WorkspaceConflictError, WorkspaceExistsError, type WorkspaceFs } from "../fs/types";
 import { resolveProfileChain, type ZumenAssetLoader } from "./assets";
 import type { ZumenEngineFactory, ZumenSessionHandle } from "./engine";
 import { recompressPng } from "./png";
@@ -99,14 +100,14 @@ function paletteParam(mode: PaletteMode): string | undefined {
  */
 export class DrawingDocumentManager {
   private readonly docs = new Map<string, OpenDrawingEntry>();
-  private readonly backups: OpfsBackupStore;
+  private readonly backups: BackupStore;
   private readonly listeners = new Set<(path: string) => void>();
 
   constructor(
     private readonly fs: WorkspaceFs,
     private readonly engineFactory: ZumenEngineFactory,
     private readonly assets: ZumenAssetLoader,
-    backups?: OpfsBackupStore,
+    backups?: BackupStore,
   ) {
     this.backups = backups ?? new OpfsBackupStore();
   }
@@ -854,12 +855,27 @@ export class DrawingDocumentManager {
     });
   }
 
-  /** 人間専用: 現在の図面バイト列を元のファイルへ上書き保存する（直前ファイルを OPFS へ控え保存）。 */
-  async save(rawPath: string, options?: { force?: boolean }): Promise<DrawingInfo> {
+  /**
+   * 人間専用: 現在の図面バイト列を元のファイルへ上書き保存する（直前ファイルを OPFS へ控え保存）。
+   * 控えを保存できなければ `BackupError` で中止する。`skipBackup` は利用者が控えなしを選んだ場合だけ渡す。
+   */
+  async save(
+    rawPath: string,
+    options?: { force?: boolean; skipBackup?: boolean },
+  ): Promise<DrawingInfo> {
     const entry = await this.requireOpen(rawPath);
     return this.enqueue(entry, async () => {
-      const { bytes: diskBytes } = await this.fs.readBytes(entry.path);
-      await this.backups.saveBackup(this.fs.id, entry.path, diskBytes);
+      if (!options?.force) {
+        // 競合で止まる保存のたびに控えの世代を使い切らないよう、控えの前に確かめる。
+        const current = await this.fs.stat(entry.path);
+        if (current.version !== entry.diskVersion) {
+          throw new WorkspaceConflictError(entry.path, current.version);
+        }
+      }
+      if (!options?.skipBackup) {
+        const { bytes: diskBytes } = await this.fs.readBytes(entry.path);
+        await this.backups.saveBackup(this.fs.id, entry.path, diskBytes);
+      }
 
       const stat = await this.fs.writeBytes(entry.path, entry.currentBytes, {
         ...(options?.force ? {} : { expectedVersion: entry.diskVersion }),
@@ -876,11 +892,12 @@ export class DrawingDocumentManager {
   /**
    * 新しいファイルとして書き込む。同名が既にあれば `WorkspaceExistsError` で拒否する。
    * `overwrite` は利用者が上書きを選んだ場合だけ渡す。直前の内容を OPFS に控えてから置き換える。
+   * 控えを保存できなければ `BackupError` で中止する。`skipBackup` は利用者が控えなしを選んだ場合だけ渡す。
    */
   private async writeNewFile(
     targetPath: string,
     bytes: Uint8Array,
-    options?: { overwrite?: boolean },
+    options?: { overwrite?: boolean; skipBackup?: boolean },
   ): Promise<void> {
     if (!options?.overwrite) {
       await this.fs.writeBytes(targetPath, bytes, { create: true, exclusive: true });
@@ -897,8 +914,10 @@ export class DrawingDocumentManager {
           `「${targetPath}」は未保存の変更がある図面として開かれているため、上書きできません。先に保存するか変更を取り消してください。`,
         );
       }
-      const { bytes: previous } = await this.fs.readBytes(targetPath);
-      await this.backups.saveBackup(this.fs.id, targetPath, previous);
+      if (!options.skipBackup) {
+        const { bytes: previous } = await this.fs.readBytes(targetPath);
+        await this.backups.saveBackup(this.fs.id, targetPath, previous);
+      }
     }
     await this.fs.writeBytes(targetPath, bytes, { create: true });
   }
@@ -908,7 +927,7 @@ export class DrawingDocumentManager {
     rawPath: string,
     targetRawPath: string,
     format: "dxf" | "svg" | "png",
-    options?: { overwrite?: boolean },
+    options?: { overwrite?: boolean; skipBackup?: boolean },
   ): Promise<{ targetPath: string; bytes: number }> {
     const entry = await this.requireOpen(rawPath);
     const targetPath = normalizeRelativePath(targetRawPath);
@@ -980,7 +999,7 @@ export class DrawingDocumentManager {
   async createNewDxf(
     targetRawPath: string,
     unit: "millimeter" | "meter" = "millimeter",
-    options?: { overwrite?: boolean },
+    options?: { overwrite?: boolean; skipBackup?: boolean },
   ): Promise<string> {
     const targetPath = normalizeRelativePath(targetRawPath);
     if (!options?.overwrite) await assertDestinationFree(this.fs, targetPath);

@@ -518,7 +518,9 @@ function ToolCard({
                     <span>
                       {action.conflict === "destination_exists"
                         ? "控えを取って上書き"
-                        : "外の変更を破棄して上書き"}
+                        : action.conflict === "backup_failed"
+                          ? "控えなしで続ける"
+                          : "外の変更を破棄して上書き"}
                     </span>
                   </button>
                 </>

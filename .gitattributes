@@ -1,0 +1,3 @@
+# 改行は LF に統一する。Windows で core.autocrlf が有効でも、取り出したファイルを CRLF にしない
+# （Biome の整形検査は LF を前提にしているため、CRLF になると `npm run check` が失敗する）。
+* text=auto eol=lf

@@ -2,6 +2,7 @@ import type { ZumenAssetLoader } from "../drawing/assets";
 import type { ZumenEngineFactory } from "../drawing/engine";
 import { DrawingDocumentManager } from "../drawing/manager";
 import type { ViewCommand, WorkspaceViewState } from "../drawing/types";
+import { BackupError, type BackupStore, planFolderBackup } from "../fs/backup";
 import { checkRenameDestination, statIfExists } from "../fs/destination";
 import { OpfsBackupStore } from "../fs/opfs-fs";
 import { extensionOf, isProtectedDrawingOrBimPath } from "../fs/paths";
@@ -19,6 +20,8 @@ import { describeActionRequest, validateActionArgs } from "./action-args";
 import { guardTextWriteTarget, guardWorkspacePath } from "./guard";
 import {
   ACTION_LABELS,
+  type ActionConflict,
+  type ActionDetail,
   type ActionKind,
   type ActionProposal,
   type ActionRequest,
@@ -47,9 +50,11 @@ const DEFAULT_VIEW_BRIDGE: ViewBridge = {
 export class BrowserKernel {
   readonly fs: WorkspaceFs;
   readonly drawings: DrawingDocumentManager;
-  readonly backups: OpfsBackupStore;
+  readonly backups: BackupStore;
   private viewBridge: ViewBridge;
   private readonly actions = new Map<string, ActionProposal>();
+  /** 札ごとに、利用者が札の上で受け入れた判断（上書き・控えなし）。札の外からは変えられない。 */
+  private readonly acceptedConflicts = new Map<string, Set<ActionConflict>>();
   private readonly textChanges = new Map<string, TextChangeRecord>();
   private readonly actionListeners = new Set<() => void>();
 
@@ -58,9 +63,11 @@ export class BrowserKernel {
     engineFactory: ZumenEngineFactory;
     assets: ZumenAssetLoader;
     viewBridge?: ViewBridge;
+    /** 控えの保存先。省略時は OPFS。単体テストではメモリ内のものを渡す。 */
+    backups?: BackupStore;
   }) {
     this.fs = params.fs;
-    this.backups = new OpfsBackupStore();
+    this.backups = params.backups ?? new OpfsBackupStore();
     this.drawings = new DrawingDocumentManager(
       params.fs,
       params.engineFactory,
@@ -122,6 +129,7 @@ export class BrowserKernel {
         tone: "warn",
       });
     }
+    details.push(...(await this.describeDeleteTarget(request)));
     const proposal: ActionProposal = {
       ...request,
       id: crypto.randomUUID(),
@@ -161,9 +169,49 @@ export class BrowserKernel {
     }
   }
 
+  /** フォルダーの削除では、消える中身の量と、控えを取れるかどうかを札に示す。 */
+  private async describeDeleteTarget(request: ActionRequest): Promise<ActionDetail[]> {
+    if (request.kind !== "delete_entry") return [];
+    const existing = await statIfExists(this.fs, request.params.path);
+    if (existing?.kind !== "directory") return [];
+    const plan = await planFolderBackup(this.fs, request.params.path);
+    if (plan.overLimit) {
+      return [
+        {
+          label: "注意",
+          value: `フォルダーです。${plan.overLimit}。実行すると、控えなしで削除するかの確認に進みます。`,
+          tone: "warn",
+        },
+      ];
+    }
+    return [
+      {
+        label: "中身",
+        value: `フォルダー（配下のファイル ${plan.files.length} 件・合計 ${plan.totalBytes.toLocaleString()} B）。すべて控えてから削除します。`,
+      },
+    ];
+  }
+
+  /** 削除の前に控えを取る。フォルダーは配下のファイルをすべて控える。戻り値は控えた件数。 */
+  private async backupBeforeDelete(target: string, kind: "file" | "directory"): Promise<number> {
+    if (kind === "file") {
+      const { bytes } = await this.fs.readBytes(target);
+      await this.backups.saveBackup(this.fs.id, target, bytes);
+      return 1;
+    }
+    const plan = await planFolderBackup(this.fs, target);
+    if (plan.overLimit) throw new BackupError(plan.overLimit);
+    for (const file of plan.files) {
+      const { bytes } = await this.fs.readBytes(file.path);
+      await this.backups.saveBackup(this.fs.id, file.path, bytes);
+    }
+    return plan.files.length;
+  }
+
   /**
    * 人間専用: 確認の札を実行する。
-   * `force`（上書きの強行）は、上書きになることが札に示された後に利用者が選んだ場合だけ受け付ける。
+   * `force` は「札に今示されている問題（上書きになる・控えを取れない）を受け入れて進める」という
+   * 利用者の選択で、問題が札に示された後にだけ受け付ける。受け入れた判断は札ごとに覚えておく。
    */
   async executeAction(
     actor: Actor,
@@ -182,40 +230,50 @@ export class BrowserKernel {
     if (force && !action.conflict) {
       throw new OperationError(
         "bad_request",
-        "上書きの強行は、上書きになることが示された確認の札でだけ選べます。",
+        "上書きや控えなしの実行は、その問題が示された確認の札でだけ選べます。",
       );
     }
+    const accepted = this.acceptedConflicts.get(id) ?? new Set<ActionConflict>();
+    if (force && action.conflict) {
+      accepted.add(action.conflict);
+      this.acceptedConflicts.set(id, accepted);
+    }
+    const overwrite = accepted.has("destination_exists");
+    const discardOutside = accepted.has("changed_outside");
+    const skipBackup = accepted.has("backup_failed");
+    const backupNote = skipBackup ? "控えは残していません" : "直前の内容を OPFS に控え保存";
 
     try {
       let resultMessage = "実行しました。";
       switch (action.kind) {
         case "create_drawing": {
           const { path: target, unit } = action.params;
-          await this.drawings.createNewDxf(target, unit, { overwrite: force });
+          await this.drawings.createNewDxf(target, unit, { overwrite, skipBackup });
           this.viewBridge.notifyFileChanged(target);
           this.viewBridge.dispatchViewCommand({ type: "open", path: target });
-          resultMessage = force
-            ? `既存の「${target}」を OPFS に控えてから、新規 DXF で置き換えました。`
+          resultMessage = overwrite
+            ? `既存の「${target}」を新規 DXF で置き換えました（${backupNote}）。`
             : `新規 DXF「${target}」を作成しました。`;
           break;
         }
         case "save_drawing": {
           const target = action.params.path;
-          await this.drawings.save(target, { force });
+          await this.drawings.save(target, { force: discardOutside, skipBackup });
           this.viewBridge.notifyFileChanged(target);
-          resultMessage = force
-            ? `外での変更を破棄して、図面「${target}」を上書き保存しました（直前ファイルを OPFS に控え保存）。`
-            : `図面「${target}」を上書き保存しました（直前ファイルを OPFS に控え保存）。`;
+          resultMessage = discardOutside
+            ? `外での変更を破棄して、図面「${target}」を上書き保存しました（${backupNote}）。`
+            : `図面「${target}」を上書き保存しました（${backupNote}）。`;
           break;
         }
         case "export_drawing": {
           const { path: source, targetPath: target, format } = action.params;
           const out = await this.drawings.exportDrawing(source, target, format, {
-            overwrite: force,
+            overwrite,
+            skipBackup,
           });
           this.viewBridge.notifyFileChanged(out.targetPath);
-          resultMessage = force
-            ? `既存の「${out.targetPath}」を OPFS に控えてから、書き出し（${out.bytes.toLocaleString()} B）で置き換えました。`
+          resultMessage = overwrite
+            ? `既存の「${out.targetPath}」を書き出し（${out.bytes.toLocaleString()} B）で置き換えました（${backupNote}）。`
             : `「${out.targetPath}」（${out.bytes.toLocaleString()} B）へ書き出しました。`;
           break;
         }
@@ -228,30 +286,34 @@ export class BrowserKernel {
         }
         case "rename_entry": {
           const { path: from, to } = action.params;
-          if (force) {
+          if (overwrite && !skipBackup) {
             const existing = await statIfExists(this.fs, to);
             if (existing?.kind === "file") {
               const { bytes } = await this.fs.readBytes(to);
               await this.backups.saveBackup(this.fs.id, to, bytes);
             }
           }
-          await this.fs.renameEntry(from, to, { overwrite: force });
+          await this.fs.renameEntry(from, to, { overwrite });
           this.viewBridge.notifyFileChanged(to);
-          resultMessage = force
-            ? `既存の「${to}」を OPFS に控えてから、「${from}」で置き換えました。`
+          resultMessage = overwrite
+            ? `既存の「${to}」を「${from}」で置き換えました（${backupNote}）。`
             : `「${from}」を「${to}」へ変更しました。`;
           break;
         }
         case "delete_entry": {
           const target = action.params.path;
           const stat = await this.fs.stat(target);
-          if (stat.kind === "file") {
-            const { bytes } = await this.fs.readBytes(target);
-            await this.backups.saveBackup(this.fs.id, target, bytes);
-          }
+          // 控えをすべて取り終えてから削除する。途中で失敗したら何も消さない。
+          const backedUp = skipBackup ? 0 : await this.backupBeforeDelete(target, stat.kind);
           await this.fs.deleteEntry(target);
           this.viewBridge.notifyFileChanged(target);
-          resultMessage = `「${target}」を削除しました（ファイルは OPFS に控えを保存）。`;
+          if (stat.kind === "file") {
+            resultMessage = `「${target}」を削除しました（${backupNote}）。`;
+          } else if (skipBackup) {
+            resultMessage = `フォルダー「${target}」を中身ごと削除しました（控えは残していません）。`;
+          } else {
+            resultMessage = `フォルダー「${target}」を削除しました（配下のファイル ${backedUp} 件を OPFS に控え保存）。`;
+          }
           break;
         }
         case "convert_encoding": {
@@ -274,9 +336,18 @@ export class BrowserKernel {
       action.resultMessage = resultMessage;
       delete action.conflict;
       delete action.errorMessage;
+      this.acceptedConflicts.delete(id);
       this.emitActions();
       return action;
     } catch (error) {
+      if (error instanceof BackupError) {
+        // 控えを取れない。黙って続けず、札の上で利用者に選ばせる（上書き・削除はまだ行っていない）。
+        const message = `${error.message}上書き・削除はまだ行っていません。控えなしで続けると、今の内容は元に戻せません。`;
+        action.conflict = "backup_failed";
+        action.errorMessage = message;
+        this.emitActions();
+        throw new OperationError("conflict", message);
+      }
       if (action.kind === "save_drawing" && error instanceof WorkspaceConflictError) {
         // 競合は失敗として閉じず、札の上で利用者に選ばせる（黙って上書きも、黙って諦めもしない）。
         const message = `「${action.params.path}」は開いた後に外で変更されています。上書きすると、外で行われた変更は失われます。`;
@@ -295,6 +366,8 @@ export class BrowserKernel {
       }
       action.status = "failed";
       action.errorMessage = error instanceof Error ? error.message : String(error);
+      delete action.conflict;
+      this.acceptedConflicts.delete(id);
       this.emitActions();
       throw error;
     }
@@ -309,6 +382,7 @@ export class BrowserKernel {
     if (!action) throw new OperationError("not_found", "確認の札が見つかりません。");
     if (action.status === "pending") {
       action.status = "dismissed";
+      this.acceptedConflicts.delete(id);
       this.emitActions();
     }
     return action;

@@ -3,6 +3,7 @@ import test from "node:test";
 import type { AgentInputItem } from "@openai/agents";
 import { pruneOldImagesFromInputItems } from "../src/kernel/agent/compaction";
 import { AGENT_TOOL_NAMES } from "../src/kernel/agent/tools";
+import { MAX_FOLDER_BACKUP_FILES, MemoryBackupStore } from "../src/kernel/fs/backup";
 import { MemoryWorkspaceFs } from "../src/kernel/fs/opfs-fs";
 import { describeActionRequest, validateActionArgs } from "../src/kernel/operations/action-args";
 import { guardTextWriteTarget, guardWorkspacePath } from "../src/kernel/operations/guard";
@@ -129,18 +130,216 @@ test("確認の札は force・未知のキー・不正な値を札を出す前�
   }
 });
 
+/** 図面エンジンを使わない（ファイル操作だけの）カーネルを作る。 */
+function createFileOnlyKernel(memFs: MemoryWorkspaceFs, backups: MemoryBackupStore): BrowserKernel {
+  const unused = () => Promise.reject(new Error("このテストでは図面エンジンを使わない"));
+  return new BrowserKernel({
+    fs: memFs,
+    engineFactory: { createSession: unused },
+    assets: { loadCatalogBytes: unused, listProfiles: unused },
+    backups,
+  });
+}
+
+async function readLatestBackup(
+  backups: MemoryBackupStore,
+  memFs: MemoryWorkspaceFs,
+  path: string,
+): Promise<string | null> {
+  const [latest] = await backups.listBackups(memFs.id, path);
+  if (!latest) return null;
+  const bytes = await backups.readBackup(memFs.id, path, latest.id);
+  return bytes ? new TextDecoder().decode(bytes) : null;
+}
+
+test("削除の札は、ファイルもフォルダーの中身も控えてから消し、結果を実際どおりに伝える", async () => {
+  const memFs = new MemoryWorkspaceFs({
+    "メモ.txt": "メモ",
+    "旧版/a.csv": "A",
+    "旧版/細目/b.md": "B",
+    "旧版/.git/config": "C",
+    "残す/c.txt": "残す",
+  });
+  const backups = new MemoryBackupStore();
+  const kernel = createFileOnlyKernel(memFs, backups);
+
+  const fileCard = await kernel.proposeAction({
+    kind: "delete_entry",
+    summary: "不要なメモを消す",
+    args: { path: "メモ.txt" },
+  });
+  assert.deepEqual(fileCard.details, [{ label: "削除対象", value: "メモ.txt" }]);
+  const fileDone = await kernel.executeAction("human", fileCard.id);
+  assert.equal(
+    fileDone.resultMessage,
+    "「メモ.txt」を削除しました（直前の内容を OPFS に控え保存）。",
+  );
+  assert.equal(await memFs.exists("メモ.txt"), false);
+  assert.equal(await readLatestBackup(backups, memFs, "メモ.txt"), "メモ");
+
+  // フォルダーは、消える中身の量を札に示し、配下のファイルを漏れなく控えてから消す
+  const dirCard = await kernel.proposeAction({
+    kind: "delete_entry",
+    summary: "旧版を消す",
+    args: { path: "旧版" },
+  });
+  assert.deepEqual(dirCard.details, [
+    { label: "削除対象", value: "旧版" },
+    {
+      label: "中身",
+      value: "フォルダー（配下のファイル 3 件・合計 3 B）。すべて控えてから削除します。",
+    },
+  ]);
+  const dirDone = await kernel.executeAction("human", dirCard.id);
+  assert.equal(
+    dirDone.resultMessage,
+    "フォルダー「旧版」を削除しました（配下のファイル 3 件を OPFS に控え保存）。",
+  );
+  assert.equal(await memFs.exists("旧版"), false);
+  assert.equal(await readLatestBackup(backups, memFs, "旧版/a.csv"), "A");
+  assert.equal(await readLatestBackup(backups, memFs, "旧版/細目/b.md"), "B");
+  assert.equal(await readLatestBackup(backups, memFs, "旧版/.git/config"), "C");
+  assert.equal(await memFs.exists("残す/c.txt"), true);
+});
+
+test("控えを保存できないときは上書き・削除を止め、利用者が選んだ場合だけ控えなしで続ける", async () => {
+  const memFs = new MemoryWorkspaceFs({
+    "メモ.txt": "メモ",
+    "旧版/a.csv": "A",
+    "旧版/b.csv": "B",
+    "仕上表.csv": "新しい版",
+    "保管/仕上表.csv": "古い版",
+  });
+  const backups = new MemoryBackupStore();
+  const kernel = createFileOnlyKernel(memFs, backups);
+  const read = async (p: string) => new TextDecoder().decode((await memFs.readBytes(p)).bytes);
+
+  backups.failWith = "ブラウザーの保存領域の空き容量が足りません";
+
+  // 削除: 控えを取れなければ消さない。札は閉じず、利用者の判断を待つ
+  const fileCard = await kernel.proposeAction({
+    kind: "delete_entry",
+    summary: "メモを消す",
+    args: { path: "メモ.txt" },
+  });
+  await assert.rejects(
+    () => kernel.executeAction("human", fileCard.id),
+    (error: unknown) =>
+      error instanceof OperationError &&
+      error.code === "conflict" &&
+      /控えを保存できませんでした: ブラウザーの保存領域の空き容量が足りません。/.test(
+        error.message,
+      ),
+  );
+  assert.equal(fileCard.status, "pending");
+  assert.equal(fileCard.conflict, "backup_failed");
+  assert.match(fileCard.errorMessage ?? "", /まだ行っていません.*元に戻せません/);
+  assert.equal(await read("メモ.txt"), "メモ");
+
+  // 「もう一度試す」は控えなしにはならない。控えなしを選べるのは利用者だけ
+  await assert.rejects(
+    () => kernel.executeAction("human", fileCard.id),
+    /控えを保存できませんでした/,
+  );
+  await assert.rejects(() => kernel.executeAction("agent", fileCard.id, { force: true }));
+  assert.equal(await read("メモ.txt"), "メモ");
+
+  const forced = await kernel.executeAction("human", fileCard.id, { force: true });
+  assert.equal(forced.status, "executed");
+  assert.equal(forced.conflict, undefined);
+  assert.equal(forced.resultMessage, "「メモ.txt」を削除しました（控えは残していません）。");
+  assert.equal(await memFs.exists("メモ.txt"), false);
+  assert.equal(await readLatestBackup(backups, memFs, "メモ.txt"), null);
+
+  // フォルダー: 途中で控えに失敗したら、中身を 1 つも消さない
+  const dirCard = await kernel.proposeAction({
+    kind: "delete_entry",
+    summary: "旧版を消す",
+    args: { path: "旧版" },
+  });
+  await assert.rejects(
+    () => kernel.executeAction("human", dirCard.id),
+    /控えを保存できませんでした/,
+  );
+  assert.equal(dirCard.conflict, "backup_failed");
+  assert.equal(await read("旧版/a.csv"), "A");
+  assert.equal(await read("旧版/b.csv"), "B");
+
+  // 控えを取れるようになれば、「もう一度試す」で控えを取って実行される
+  backups.failWith = null;
+  const retried = await kernel.executeAction("human", dirCard.id);
+  assert.match(retried.resultMessage ?? "", /配下のファイル 2 件を OPFS に控え保存/);
+  assert.equal(await readLatestBackup(backups, memFs, "旧版/b.csv"), "B");
+
+  // 上書きの確認と控えの失敗が続いた場合、それぞれを利用者が選んで初めて置き換わる
+  backups.failWith = "このブラウザーでは控えの保存先（OPFS）を使えません";
+  const renameCard = await kernel.proposeAction({
+    kind: "rename_entry",
+    summary: "保管フォルダーへ移す",
+    args: { path: "仕上表.csv", to: "保管/仕上表.csv" },
+  });
+  await assert.rejects(() => kernel.executeAction("human", renameCard.id), /既にあります/);
+  assert.equal(renameCard.conflict, "destination_exists");
+  await assert.rejects(
+    () => kernel.executeAction("human", renameCard.id, { force: true }),
+    /控えを保存できませんでした/,
+  );
+  assert.equal(renameCard.status, "pending");
+  assert.equal(renameCard.conflict, "backup_failed");
+  assert.equal(await read("仕上表.csv"), "新しい版");
+  assert.equal(await read("保管/仕上表.csv"), "古い版");
+
+  const replaced = await kernel.executeAction("human", renameCard.id, { force: true });
+  assert.equal(
+    replaced.resultMessage,
+    "既存の「保管/仕上表.csv」を「仕上表.csv」で置き換えました（控えは残していません）。",
+  );
+  assert.equal(await read("保管/仕上表.csv"), "新しい版");
+});
+
+test("控えを取りきれない大きなフォルダーは、札に示したうえで利用者に選ばせる", async () => {
+  const files: Record<string, string> = {};
+  for (let i = 0; i <= MAX_FOLDER_BACKUP_FILES; i++) files[`大量/f${i}.txt`] = "x";
+  const memFs = new MemoryWorkspaceFs(files);
+  const backups = new MemoryBackupStore();
+  const kernel = createFileOnlyKernel(memFs, backups);
+
+  const card = await kernel.proposeAction({
+    kind: "delete_entry",
+    summary: "まとめて消す",
+    args: { path: "大量" },
+  });
+  assert.deepEqual(card.details.at(-1), {
+    label: "注意",
+    value: `フォルダーです。配下のファイルが ${MAX_FOLDER_BACKUP_FILES} 件を超えるため、控えを取りきれません。実行すると、控えなしで削除するかの確認に進みます。`,
+    tone: "warn",
+  });
+
+  await assert.rejects(() => kernel.executeAction("human", card.id), /控えを取りきれません/);
+  assert.equal(card.conflict, "backup_failed");
+  assert.equal(await memFs.exists("大量/f0.txt"), true);
+  assert.equal(
+    await readLatestBackup(backups, memFs, "大量/f0.txt"),
+    null,
+    "中途半端な控えを残さない",
+  );
+
+  const done = await kernel.executeAction("human", card.id, { force: true });
+  assert.equal(
+    done.resultMessage,
+    "フォルダー「大量」を中身ごと削除しました（控えは残していません）。",
+  );
+  assert.equal(await memFs.exists("大量"), false);
+});
+
 test("名前変更の札は、移動先の既存ファイルを利用者の選択なしに上書きしない", async () => {
   const memFs = new MemoryWorkspaceFs({
     "仕上表.csv": "新しい版",
     "保管/仕上表.csv": "古い版",
     "図面/a.txt": "A",
   });
-  const unused = () => Promise.reject(new Error("このテストでは図面エンジンを使わない"));
-  const kernel = new BrowserKernel({
-    fs: memFs,
-    engineFactory: { createSession: unused },
-    assets: { loadCatalogBytes: unused, listProfiles: unused },
-  });
+  const backups = new MemoryBackupStore();
+  const kernel = createFileOnlyKernel(memFs, backups);
   const read = async (p: string) => new TextDecoder().decode((await memFs.readBytes(p)).bytes);
 
   const card = await kernel.proposeAction({
@@ -170,8 +369,10 @@ test("名前変更の札は、移動先の既存ファイルを利用者の選�
 
   const done = await kernel.executeAction("human", card.id, { force: true });
   assert.equal(done.status, "executed");
+  assert.match(done.resultMessage ?? "", /直前の内容を OPFS に控え保存/);
   assert.equal(await memFs.exists("仕上表.csv"), false);
   assert.equal(await read("保管/仕上表.csv"), "新しい版");
+  assert.equal(await readLatestBackup(backups, memFs, "保管/仕上表.csv"), "古い版");
 
   // 既存フォルダーへの移動は混ぜ合わせず、上書きの選択肢も出さない
   const intoDir = await kernel.proposeAction({

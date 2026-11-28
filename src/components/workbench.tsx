@@ -30,6 +30,7 @@ import type {
   SelectionAttachment,
   ViewCommand,
 } from "@/kernel/drawing/types";
+import { BackupError } from "@/kernel/fs/backup";
 import { findAvailablePath } from "@/kernel/fs/destination";
 import {
   ensureHandleReadWritePermission,
@@ -556,8 +557,22 @@ export function Workbench() {
     if (!tab) return;
     try {
       if (tab.kind === "drawing") {
-        await kernel.drawings.save(tab.path);
-        notify(`図面「${tab.path}」を保存しました（直前ファイルを OPFS に控え保存）。`);
+        try {
+          await kernel.drawings.save(tab.path);
+          notify(`図面「${tab.path}」を保存しました（直前ファイルを OPFS に控え保存）。`);
+        } catch (err) {
+          if (!(err instanceof BackupError)) throw err;
+          // 控えを取れないまま黙って上書きしない。続けるかどうかは利用者が決める。
+          const proceed = window.confirm(
+            `${err.message}\n\n保存はまだ行っていません。控えなしで保存すると、今のファイルの内容は元に戻せません。\n控えなしで保存しますか？`,
+          );
+          if (!proceed) {
+            notify(`保存を中止しました。${err.message}`);
+            return;
+          }
+          await kernel.drawings.save(tab.path, { skipBackup: true });
+          notify(`図面「${tab.path}」を保存しました（控えは残していません）。`);
+        }
       } else if (tab.kind === "text") {
         const res = await kernel.writeTextSafe("human", {
           path: tab.path,

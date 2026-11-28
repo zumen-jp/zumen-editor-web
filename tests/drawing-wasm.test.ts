@@ -10,6 +10,7 @@ import {
   SAMPLE_DRAWING_PATH,
   SAMPLE_SCHEDULE_PATH,
 } from "../src/kernel/drawing/sample-dxf";
+import { BackupError, MemoryBackupStore } from "../src/kernel/fs/backup";
 import { MemoryWorkspaceFs } from "../src/kernel/fs/opfs-fs";
 import { WorkspaceExistsError } from "../src/kernel/fs/types";
 import { BrowserKernel } from "../src/kernel/operations/kernel";
@@ -42,10 +43,12 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
     return new Uint8Array(buf);
   });
 
+  const backups = new MemoryBackupStore();
   const kernel = new BrowserKernel({
     fs: memFs,
     engineFactory,
     assets: createTestAssetLoader(),
+    backups,
   });
 
   try {
@@ -153,8 +156,17 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
     await assert.rejects(() => kernel.executeAction("agent", saveCard.id));
 
     // 人間だけが確認の札を実行して保存できる
+    const beforeSave = (await memFs.readBytes(SAMPLE_DRAWING_PATH)).bytes;
     const executed = await kernel.executeAction("human", saveCard.id);
     assert.equal(executed.status, "executed");
+    assert.match(executed.resultMessage ?? "", /直前の内容を OPFS に控え保存/);
+    const savedBackups = await backups.listBackups(memFs.id, SAMPLE_DRAWING_PATH);
+    assert.equal(savedBackups.length, 1);
+    assert.deepEqual(
+      await backups.readBackup(memFs.id, SAMPLE_DRAWING_PATH, savedBackups[0]?.id ?? ""),
+      beforeSave,
+      "保存の直前の内容が控えに残る",
+    );
     const afterSave = await kernel.drawings.open(SAMPLE_DRAWING_PATH, { fresh: true });
     assert.equal(afterSave.dirty, false);
     assert.equal(afterSave.hash, applied.hash);
@@ -179,7 +191,7 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
     // 競合が示される前は、利用者であっても force を選べない
     await assert.rejects(
       () => kernel.executeAction("human", conflictCard.id, { force: true }),
-      /上書きになることが示された確認の札でだけ/,
+      /問題が示された確認の札でだけ/,
     );
 
     // 外部アプリによる書き換えを模擬する（内容は同じでも版が変わる）
@@ -244,7 +256,13 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
 
     const overwritten = await kernel.executeAction("human", secondExport.id, { force: true });
     assert.equal(overwritten.status, "executed");
-    assert.match(overwritten.resultMessage ?? "", /控えてから/);
+    assert.match(overwritten.resultMessage ?? "", /直前の内容を OPFS に控え保存/);
+    const exportBackups = await backups.listBackups(memFs.id, exportTarget);
+    assert.deepEqual(
+      await backups.readBackup(memFs.id, exportTarget, exportBackups[0]?.id ?? ""),
+      userEdited,
+      "上書きされた内容が控えに残る",
+    );
     assert.notDeepEqual((await memFs.readBytes(exportTarget)).bytes, userEdited);
 
     // 人の操作（画面の書き出し）も既定では上書きしない
@@ -282,6 +300,40 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
     await assert.rejects(() => kernel.executeAction("human", dirCard.id), /既にあるフォルダー/);
     assert.equal(dirCard.status, "failed");
     assert.equal(dirCard.conflict, undefined);
+
+    // 10. 控えを保存できないときは保存を止め、利用者が選んだ場合だけ控えなしで保存する
+    const diskBefore = await memFs.stat(SAMPLE_DRAWING_PATH);
+    backups.failWith = "ブラウザーの保存領域の空き容量が足りません";
+    const noBackupCard = await kernel.proposeAction({
+      kind: "save_drawing",
+      summary: "保存",
+      args: { path: SAMPLE_DRAWING_PATH },
+    });
+    await assert.rejects(
+      () => kernel.executeAction("human", noBackupCard.id),
+      /控えを保存できませんでした: ブラウザーの保存領域の空き容量が足りません。/,
+    );
+    assert.equal(noBackupCard.status, "pending", "控えの失敗では札を閉じず、利用者の判断を待つ");
+    assert.equal(noBackupCard.conflict, "backup_failed");
+    assert.match(noBackupCard.errorMessage ?? "", /元に戻せません/);
+    assert.equal(
+      (await memFs.stat(SAMPLE_DRAWING_PATH)).version,
+      diskBefore.version,
+      "控えを取れないまま上書きしない",
+    );
+    await assert.rejects(() => kernel.executeAction("agent", noBackupCard.id, { force: true }));
+
+    // 人の操作（画面の保存）も、控えを取れなければ止まる
+    await assert.rejects(() => kernel.drawings.save(SAMPLE_DRAWING_PATH), BackupError);
+    assert.equal((await memFs.stat(SAMPLE_DRAWING_PATH)).version, diskBefore.version);
+
+    const savedWithoutBackup = await kernel.executeAction("human", noBackupCard.id, {
+      force: true,
+    });
+    assert.equal(savedWithoutBackup.status, "executed");
+    assert.match(savedWithoutBackup.resultMessage ?? "", /控えは残していません/);
+    assert.notEqual((await memFs.stat(SAMPLE_DRAWING_PATH)).version, diskBefore.version);
+    backups.failWith = null;
   } finally {
     await kernel.dispose();
   }

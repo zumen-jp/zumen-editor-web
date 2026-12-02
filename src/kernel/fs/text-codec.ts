@@ -143,7 +143,7 @@ function tryDecode(bytes: Uint8Array, label: string): string | null {
   }
 }
 
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) return false;
   for (let i = 0; i < a.byteLength; i++) {
     if (a[i] !== b[i]) return false;

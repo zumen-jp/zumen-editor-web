@@ -7,12 +7,19 @@ import { checkRenameDestination, statIfExists } from "../fs/destination";
 import { OpfsBackupStore } from "../fs/opfs-fs";
 import { extensionOf, isProtectedDrawingOrBimPath } from "../fs/paths";
 import { searchWorkspaceText } from "../fs/search";
-import type { Eol, TextEncoding, TextFormat } from "../fs/text-codec";
+import {
+  type Eol,
+  encodeTextBytes,
+  sameBytes,
+  type TextEncoding,
+  type TextFormat,
+} from "../fs/text-codec";
 import {
   type TextChangeRecord,
   WorkspaceConflictError,
   WorkspaceExistsError,
   type WorkspaceFs,
+  WorkspaceNotFoundError,
 } from "../fs/types";
 import { parseSpreadsheetBytes } from "../sheet/reader";
 import { getTextChangeRecord, saveTextChangeRecord } from "../storage/idb";
@@ -33,7 +40,7 @@ export interface ViewBridge {
   getViewState(): WorkspaceViewState;
   dispatchViewCommand(command: ViewCommand): void;
   isTextDirty(path: string): boolean;
-  notifyFileChanged(path: string): void;
+  notifyFileChanged(path: string, kind?: "deleted"): void;
 }
 
 const DEFAULT_VIEW_BRIDGE: ViewBridge = {
@@ -488,17 +495,58 @@ export class BrowserKernel {
       throw new OperationError("forbidden", "テキスト変更の復元は利用者だけが行えます。");
     }
     const record = this.textChanges.get(changeId) ?? (await getTextChangeRecord(changeId));
-    if (!record) throw new OperationError("not_found", "変更記録が見つかりません。");
+    if (!record || record.workspaceId !== this.fs.id) {
+      throw new OperationError("not_found", "この作業フォルダーに変更記録が見つかりません。");
+    }
     if (record.reverted) return record;
-    if (record.beforeText === null) {
-      await this.fs.deleteEntry(record.path);
-    } else {
-      await this.fs.writeText(record.path, record.beforeText, record.format, { create: true });
+
+    const { path, beforeText } = record;
+    const assertTabSaved = () => {
+      if (this.viewBridge.isTextDirty(path)) {
+        throw new OperationError(
+          "conflict",
+          `「${path}」には未保存の編集があるため、元に戻せません。`,
+        );
+      }
+    };
+    assertTabSaved();
+    const expected = encodeTextBytes(record.afterText, record.format);
+    const changed = new OperationError(
+      "conflict",
+      `「${path}」はテキスト更新時と状態が異なるため、元に戻せません。`,
+    );
+    try {
+      const target = await this.fs.stat(path);
+      if (target.kind !== "file" || target.size !== expected.byteLength) throw changed;
+      const { bytes, stat } = await this.fs.readBytes(path);
+      if (!sameBytes(bytes, expected)) throw changed;
+
+      if (beforeText === null) {
+        // 照合したバイト列をそのまま控え、控えの保存中に始まった編集も保護する。
+        await this.backups.saveBackup(this.fs.id, path, bytes);
+        assertTabSaved();
+        await this.fs.deleteEntry(path, { expectedVersion: stat.version });
+      } else {
+        assertTabSaved();
+        await this.fs.writeText(path, beforeText, record.format, {
+          expectedVersion: stat.version,
+          create: false,
+        });
+      }
+    } catch (error) {
+      if (
+        error instanceof WorkspaceNotFoundError ||
+        error instanceof WorkspaceConflictError ||
+        (error instanceof DOMException && error.name === "TypeMismatchError")
+      ) {
+        throw changed;
+      }
+      throw error;
     }
     record.reverted = true;
     this.textChanges.set(record.id, record);
     await saveTextChangeRecord(record);
-    this.viewBridge.notifyFileChanged(record.path);
+    this.viewBridge.notifyFileChanged(path, beforeText === null ? "deleted" : undefined);
     return record;
   }
 

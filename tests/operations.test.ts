@@ -152,6 +152,157 @@ async function readLatestBackup(
   return bytes ? new TextDecoder().decode(bytes) : null;
 }
 
+test("テキストの復元は、AI の変更後に利用者が保存した追記を残す", async () => {
+  const memFs = new MemoryWorkspaceFs({ "既存.txt": "変更前" });
+  const kernel = createFileOnlyKernel(memFs, new MemoryBackupStore());
+  for (const path of ["既存.txt", "新規.txt"]) {
+    const { change } = await kernel.writeTextSafe("agent", { path, text: "AI の変更" });
+    assert.ok(change);
+    const edited = "AI の変更\n利用者の追記";
+    await kernel.writeTextSafe("human", { path, text: edited });
+    await assert.rejects(
+      () => kernel.revertTextChange("human", change.id),
+      (err: unknown) => err instanceof OperationError && err.code === "conflict",
+    );
+    assert.equal((await memFs.readText(path)).decoded.text, edited);
+    assert.equal(change.reverted, false);
+  }
+});
+
+test("テキストの復元は、未保存の編集と本文が同じでも形式が変わったファイルを保護する", async () => {
+  const path = "メモ.txt";
+  const memFs = new MemoryWorkspaceFs({ [path]: "変更前" });
+  const kernel = createFileOnlyKernel(memFs, new MemoryBackupStore());
+  const { change } = await kernel.writeTextSafe("agent", { path, text: "AI の変更\n" });
+  assert.ok(change);
+  let dirty = true;
+  kernel.setViewBridge({
+    getViewState: () => ({ activePath: path, openTabs: [] }),
+    dispatchViewCommand: () => {},
+    isTextDirty: (target) => dirty && target === path,
+    notifyFileChanged: () => assert.fail("編集中のファイルを再読込してはいけない"),
+  });
+  const isConflict = (err: unknown) => err instanceof OperationError && err.code === "conflict";
+  await assert.rejects(() => kernel.revertTextChange("human", change.id), isConflict);
+  assert.equal((await memFs.readText(path)).decoded.text, change.afterText);
+  dirty = false;
+  const reformatted = new TextEncoder().encode("\uFEFFAI の変更\r\n");
+  await memFs.writeBytes(path, reformatted);
+  await assert.rejects(() => kernel.revertTextChange("human", change.id), isConflict);
+  assert.deepEqual((await memFs.readBytes(path)).bytes, reformatted);
+  assert.equal(change.reverted, false);
+});
+
+test("既存テキストは変更前の形式で復元し、同じ長さの別の内容は上書きしない", async () => {
+  const path = "既存.txt";
+  const original = new TextEncoder().encode("\uFEFF変更前\r\n");
+  const memFs = new MemoryWorkspaceFs({ [path]: original });
+  const kernel = createFileOnlyKernel(memFs, new MemoryBackupStore());
+  const first = await kernel.writeTextSafe("agent", { path, text: "北側\n" });
+  assert.ok(first.change);
+  assert.equal((await kernel.revertTextChange("human", first.change.id)).reverted, true);
+  assert.deepEqual((await memFs.readBytes(path)).bytes, original);
+
+  const { change } = await kernel.writeTextSafe("agent", { path, text: "北側\n" });
+  assert.ok(change);
+  await kernel.writeTextSafe("human", { path, text: "南側\n" });
+  await assert.rejects(
+    () => kernel.revertTextChange("human", change.id),
+    (err: unknown) => err instanceof OperationError && err.code === "conflict",
+  );
+  assert.equal((await memFs.readText(path)).decoded.text, "南側\n");
+  assert.equal(change.reverted, false);
+});
+
+test("テキスト復元は削除済みのファイルを再作成せず、同名のフォルダーも保護する", async () => {
+  const memFs = new MemoryWorkspaceFs({ "削除済み.txt": "変更前" });
+  const kernel = createFileOnlyKernel(memFs, new MemoryBackupStore());
+  const removed = await kernel.writeTextSafe("agent", { path: "削除済み.txt", text: "変更後" });
+  const replaced = await kernel.writeTextSafe("agent", { path: "同名.txt", text: "新規" });
+  assert.ok(removed.change && replaced.change);
+  await memFs.deleteEntry(removed.path);
+  await memFs.deleteEntry(replaced.path);
+  await memFs.writeBytes("同名.txt/残す.txt", new TextEncoder().encode("残す"));
+
+  for (const change of [removed.change, replaced.change]) {
+    await assert.rejects(
+      () => kernel.revertTextChange("human", change.id),
+      (err: unknown) => err instanceof OperationError && err.code === "conflict",
+    );
+    assert.equal(change.reverted, false);
+  }
+  assert.equal(await memFs.exists(removed.path), false);
+  assert.equal((await memFs.readText("同名.txt/残す.txt")).decoded.text, "残す");
+});
+
+test("既存テキストの復元は、照合後から書き戻しまでの間の外部更新を残す", async (t) => {
+  const path = "既存.txt";
+  const memFs = new MemoryWorkspaceFs({ [path]: "変更前" });
+  const kernel = createFileOnlyKernel(memFs, new MemoryBackupStore());
+  const { change } = await kernel.writeTextSafe("agent", { path, text: "AI の変更" });
+  assert.ok(change);
+  const edited = new TextEncoder().encode("他のエディターで保存した内容");
+  const writeText = memFs.writeText.bind(memFs);
+  t.mock.method(memFs, "writeText", async (...args: Parameters<typeof writeText>) => {
+    await memFs.writeBytes(path, edited);
+    return writeText(...args);
+  });
+  await assert.rejects(() => kernel.revertTextChange("human", change.id));
+  assert.deepEqual((await memFs.readBytes(path)).bytes, edited);
+  assert.equal(change.reverted, false);
+});
+
+test("新規テキストの復元は削除前のバイト列を控え、控えに失敗した場合は再試行できる", async () => {
+  const path = "新規.txt";
+  const memFs = new MemoryWorkspaceFs();
+  const backups = new MemoryBackupStore();
+  const kernel = createFileOnlyKernel(memFs, backups);
+  const { change } = await kernel.writeTextSafe("agent", {
+    path,
+    text: "AI の変更\n",
+    eol: "crlf",
+    bom: true,
+  });
+  assert.ok(change);
+  const beforeRevert = new TextEncoder().encode("\uFEFFAI の変更\r\n");
+  backups.failWith = "空き容量が足りません";
+  await assert.rejects(() => kernel.revertTextChange("human", change.id), /空き容量/);
+  assert.deepEqual((await memFs.readBytes(path)).bytes, beforeRevert);
+  assert.equal(change.reverted, false);
+
+  backups.failWith = null;
+  assert.equal((await kernel.revertTextChange("human", change.id)).reverted, true);
+  assert.equal(await memFs.exists(path), false);
+  await kernel.revertTextChange("human", change.id);
+  const [entry, ...others] = await backups.listBackups(memFs.id, path);
+  assert.ok(entry);
+  assert.equal(others.length, 0);
+  assert.deepEqual(await backups.readBackup(memFs.id, path, entry.id), beforeRevert);
+});
+
+test("新規テキストの復元は、控えを保存している間に変わったファイルを保護する", async (t) => {
+  const path = "新規.txt";
+  const memFs = new MemoryWorkspaceFs();
+  const backups = new MemoryBackupStore();
+  const kernel = createFileOnlyKernel(memFs, backups);
+  const saveBackup = backups.saveBackup.bind(backups);
+  const edited = new TextEncoder().encode("控えの保存中に追記した内容");
+  t.mock.method(
+    backups,
+    "saveBackup",
+    async (workspaceId: string, path: string, bytes: Uint8Array) => {
+      const result = await saveBackup(workspaceId, path, bytes);
+      await memFs.writeBytes(path, edited);
+      return result;
+    },
+  );
+  const { change } = await kernel.writeTextSafe("agent", { path, text: "AI の変更" });
+  assert.ok(change);
+  await assert.rejects(() => kernel.revertTextChange("human", change.id));
+  assert.deepEqual((await memFs.readBytes(path)).bytes, edited);
+  assert.equal(change.reverted, false);
+});
+
 test("削除の札は、ファイルもフォルダーの中身も控えてから消し、結果を実際どおりに伝える", async () => {
   const memFs = new MemoryWorkspaceFs({
     "メモ.txt": "メモ",

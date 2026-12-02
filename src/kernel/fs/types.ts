@@ -113,7 +113,8 @@ export interface WorkspaceFs {
     options?: { expectedVersion?: string; create?: boolean },
   ): Promise<FileStatInfo>;
   mkdir(relativeDir: string): Promise<void>;
-  deleteEntry(relativePath: string): Promise<void>;
+  /** 版を指定すると、一致するファイルだけを削除する。 */
+  deleteEntry(relativePath: string, options?: { expectedVersion?: string }): Promise<void>;
   /**
    * 移動先が既にあれば `WorkspaceExistsError` で拒否する。
    * `overwrite: true` はファイルからファイルへの上書きだけを許す（フォルダーの混ぜ合わせはしない）。

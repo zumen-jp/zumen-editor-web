@@ -117,6 +117,16 @@ export class DrawingDocumentManager {
     return () => this.listeners.delete(listener);
   }
 
+  getDirtyPaths(): string[] {
+    return [...this.docs.values()]
+      .filter((entry) => this.isDirty(entry))
+      .map((entry) => entry.path);
+  }
+
+  getProposal(path: string, id: string): DrawingProposal | undefined {
+    return this.docs.get(path)?.proposals.find((proposal) => proposal.id === id);
+  }
+
   private emitChange(path: string): void {
     for (const fn of this.listeners) fn(path);
   }

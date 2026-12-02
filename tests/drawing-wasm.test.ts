@@ -128,6 +128,8 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
     });
     assert.equal(proposal.status, "pending");
     assert.equal(proposal.appliedCount, 1);
+    assert.equal(kernel.drawings.getProposal(SAMPLE_DRAWING_PATH, proposal.id)?.status, "pending");
+    assert.deepEqual(kernel.drawings.getDirtyPaths(), []);
 
     const beforeApply = await kernel.drawings.open(SAMPLE_DRAWING_PATH);
     assert.equal(beforeApply.dirty, false);
@@ -136,11 +138,14 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
     // 7. 人間による適用 -> Undo -> Redo -> 保存
     const applied = await kernel.drawings.applyProposal(SAMPLE_DRAWING_PATH, proposal.id);
     assert.equal(applied.dirty, true);
+    assert.equal(kernel.drawings.getProposal(SAMPLE_DRAWING_PATH, proposal.id)?.status, "applied");
+    assert.deepEqual(kernel.drawings.getDirtyPaths(), [SAMPLE_DRAWING_PATH]);
     assert.equal(applied.canUndo, true);
     assert.notEqual(applied.hash, opened.hash);
 
     const undone = await kernel.drawings.undo(SAMPLE_DRAWING_PATH);
     assert.equal(undone.dirty, false);
+    assert.deepEqual(kernel.drawings.getDirtyPaths(), []);
     assert.equal(undone.hash, opened.hash);
 
     const redone = await kernel.drawings.redo(SAMPLE_DRAWING_PATH);
@@ -334,6 +339,8 @@ test("実 zumen WASM で図面の開閉・シーン・PNG圧縮・計測・照�
     assert.match(savedWithoutBackup.resultMessage ?? "", /控えは残していません/);
     assert.notEqual((await memFs.stat(SAMPLE_DRAWING_PATH)).version, diskBefore.version);
     backups.failWith = null;
+    await kernel.drawings.close(SAMPLE_DRAWING_PATH);
+    assert.equal(kernel.drawings.getProposal(SAMPLE_DRAWING_PATH, proposal.id), undefined);
   } finally {
     await kernel.dispose();
   }

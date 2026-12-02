@@ -2,7 +2,7 @@
 
 import type { Edit, Entity } from "@zumen-jp/zumen";
 import { Upload, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchAuthState,
   fetchAvailableModels,
@@ -25,7 +25,6 @@ import type {
   CheckProfileMeta,
   DrawingCheckReport,
   DrawingInfo,
-  DrawingProposal,
   DrawingSceneBundle,
   SelectionAttachment,
   ViewCommand,
@@ -60,6 +59,7 @@ import { InspectorPanel } from "./inspector-panel";
 import { SheetViewer } from "./sheet-viewer";
 import { TextEditor } from "./text-editor";
 import { TopBar } from "./top-bar";
+import { getUnsavedPaths, listenForUnsavedChanges } from "./unsaved-changes";
 
 type OpenTab =
   | { kind: "drawing"; path: string }
@@ -154,6 +154,7 @@ export function Workbench() {
   const [actionsMap, setActionsMap] = useState<Map<string, ActionProposal>>(() => new Map());
 
   const runHandleRef = useRef<ActiveRunHandle | null>(null);
+  const currentKernelRef = useRef<BrowserKernel | null>(null);
   const engineFactoryRef = useRef<BrowserZumenEngineFactory | null>(null);
   const assetsRef = useRef<BrowserZumenAssetLoader | null>(null);
   const tabsRef = useRef(tabs);
@@ -166,6 +167,13 @@ export function Workbench() {
   placeByPathRef.current = placeByPath;
   selectedIdsByPathRef.current = selectedIdsByPath;
   hiddenLayersByPathRef.current = hiddenLayersByPath;
+
+  const unsavedPaths = useCallback(
+    () =>
+      getUnsavedPaths(tabsRef.current, currentKernelRef.current?.drawings.getDirtyPaths() ?? []),
+    [],
+  );
+  useEffect(() => listenForUnsavedChanges(window, () => unsavedPaths().size > 0), [unsavedPaths]);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -259,7 +267,11 @@ export function Workbench() {
 
       try {
         const tab = await readTextTab(k.fs, path);
-        setTabs((prev) => [...prev.filter((t) => t.path !== path), tab]);
+        setTabs((prev) =>
+          prev.some((t) => t.path === path && t.kind === "text" && t.text !== t.savedText)
+            ? prev
+            : [...prev.filter((t) => t.path !== path), tab],
+        );
       } catch (err) {
         notify(err instanceof Error ? err.message : "テキストファイルを開けませんでした。");
       }
@@ -269,7 +281,17 @@ export function Workbench() {
 
   const attachWorkspace = useCallback(
     async (fs: WorkspaceFs) => {
-      if (kernel) await kernel.dispose().catch(() => undefined);
+      const previous = currentKernelRef.current;
+      const dirty = unsavedPaths();
+      if (
+        previous &&
+        dirty.size > 0 &&
+        !window.confirm(
+          `未保存のファイルがあります。\n${[...dirty].join("\n")}\n\n変更を破棄して作業フォルダーを切り替えますか？`,
+        )
+      ) {
+        return false;
+      }
       engineFactoryRef.current ??= new BrowserZumenEngineFactory();
       assetsRef.current ??= new BrowserZumenAssetLoader();
 
@@ -345,6 +367,8 @@ export function Workbench() {
         },
       });
 
+      currentKernelRef.current = nextKernel;
+      if (previous) void previous.dispose().catch(() => undefined);
       setTabs([]);
       setActivePath(null);
       setDrawingInfos(new Map());
@@ -355,9 +379,11 @@ export function Workbench() {
 
       await refreshFiles(nextKernel);
       const profs = await nextKernel.drawings.listCheckProfiles();
+      if (currentKernelRef.current !== nextKernel) return false;
       setProfiles(profs);
 
       const loadedSessions = await listChatSessions(fs.id);
+      if (currentKernelRef.current !== nextKernel) return false;
       if (loadedSessions.length > 0) {
         setSessions(loadedSessions as ChatSessionRecord[]);
         setActiveSessionId(loadedSessions[0]!.id);
@@ -366,8 +392,9 @@ export function Workbench() {
         setSessions([fresh]);
         setActiveSessionId(fresh.id);
       }
+      return true;
     },
-    [closeTab, kernel, notify, openFileTab, refreshFiles],
+    [closeTab, notify, openFileTab, refreshFiles, unsavedPaths],
   );
 
   // カーネルの図面・確認札イベント購読
@@ -454,7 +481,7 @@ export function Workbench() {
       }
       try {
         const opfs = await openOpfsWorkspace();
-        await attachWorkspace(opfs);
+        if (!currentKernelRef.current) await attachWorkspace(opfs);
       } catch (err) {
         notify(err instanceof Error ? err.message : "ワークスペースを初期化できませんでした。");
       }
@@ -485,15 +512,30 @@ export function Workbench() {
     };
   }, [kernel, activePath, activeDrawingHash, activeSelectedIds]);
 
-  const proposalsById = useMemo(() => {
-    const map = new Map<string, DrawingProposal>();
-    for (const info of drawingInfos.values()) {
-      for (const p of info.proposals) map.set(p.id, p);
-    }
-    return map;
-  }, [drawingInfos]);
-
   // 操作ハンドラー
+  const handleCloseTab = (tab: OpenTab) => {
+    if (
+      unsavedPaths().has(tab.path) &&
+      !window.confirm(`「${tab.path}」の未保存の変更を破棄して閉じますか？`)
+    ) {
+      return;
+    }
+    if (tab.kind === "drawing" && kernel) {
+      void kernel.drawings.close(tab.path);
+      setDrawingInfos((prev) => {
+        const next = new Map(prev);
+        next.delete(tab.path);
+        return next;
+      });
+      setSceneBundles((prev) => {
+        const next = new Map(prev);
+        next.delete(tab.path);
+        return next;
+      });
+    }
+    closeTab(tab);
+  };
+
   const handleOpenLocalFolder = async () => {
     try {
       const handle = await pickLocalDirectory();
@@ -503,9 +545,9 @@ export function Workbench() {
         return;
       }
       const id = `fsa:${handle.name}:${Date.now()}`;
-      await saveRecentHandle({ id, name: handle.name, handle, openedAt: Date.now() });
       const fs = new HandleWorkspaceFs({ id, name: handle.name, kind: "fsa", root: handle });
-      await attachWorkspace(fs);
+      if (!(await attachWorkspace(fs))) return;
+      await saveRecentHandle({ id, name: handle.name, handle, openedAt: Date.now() });
       notify(`ローカルフォルダー「${handle.name}」を開きました。`);
     } catch (err) {
       if ((err as DOMException)?.name !== "AbortError") {
@@ -517,7 +559,7 @@ export function Workbench() {
   const handleSwitchOpfs = async () => {
     try {
       const opfs = await openOpfsWorkspace();
-      await attachWorkspace(opfs);
+      if (!(await attachWorkspace(opfs))) return;
       notify("ブラウザ一時領域（OPFS）へ切り替えました。");
     } catch (err) {
       notify(err instanceof Error ? err.message : "OPFS を開けませんでした。");
@@ -837,7 +879,11 @@ export function Workbench() {
               messages={activeSession.messages}
               activeRun={activeRun}
               attachment={attachment}
-              proposalsById={proposalsById}
+              getLiveProposal={
+                kernel && activeSession.workspaceId === kernel.fs.id
+                  ? (path, id) => kernel.drawings.getProposal(path, id)
+                  : null
+              }
               actionsById={actionsMap}
               onSelectSession={setActiveSessionId}
               onNewSession={() => {
@@ -951,7 +997,7 @@ export function Workbench() {
                     aria-label="タブを閉じる"
                     onClick={(e) => {
                       e.stopPropagation();
-                      closeTab(tab);
+                      handleCloseTab(tab);
                     }}
                   >
                     <X size={12} />

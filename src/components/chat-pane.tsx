@@ -32,6 +32,15 @@ import type { TextChangeRecord } from "@/kernel/fs/types";
 import type { ActionProposal } from "@/kernel/operations/types";
 import { getTextChangeRecord } from "@/kernel/storage/idb";
 
+const PROPOSAL_STATUS_LABELS = {
+  loading: "確認中",
+  pending: "未適用",
+  applied: "適用済み",
+  dismissed: "却下済み",
+  superseded: "失効",
+  stale: "失効",
+};
+
 type ChatPaneProps = {
   widthPx: number;
   auth: AuthSessionState;
@@ -40,7 +49,7 @@ type ChatPaneProps = {
   messages: ChatMessage[];
   activeRun: RunState | null;
   attachment: SelectionAttachment | null;
-  proposalsById: ReadonlyMap<string, DrawingProposal>;
+  getLiveProposal: ((path: string, id: string) => DrawingProposal | undefined) | null;
   actionsById: ReadonlyMap<string, ActionProposal>;
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
@@ -66,7 +75,7 @@ export function ChatPane({
   messages,
   activeRun,
   attachment,
-  proposalsById,
+  getLiveProposal,
   actionsById,
   onSelectSession,
   onNewSession,
@@ -177,7 +186,7 @@ export function ChatPane({
                 <TurnItemView
                   key={item.id}
                   item={item}
-                  proposalsById={proposalsById}
+                  getLiveProposal={getLiveProposal}
                   actionsById={actionsById}
                   onApplyProposal={onApplyProposal}
                   onDismissProposal={onDismissProposal}
@@ -203,7 +212,7 @@ export function ChatPane({
               <TurnItemView
                 key={item.id}
                 item={item}
-                proposalsById={proposalsById}
+                getLiveProposal={getLiveProposal}
                 actionsById={actionsById}
                 onApplyProposal={onApplyProposal}
                 onDismissProposal={onDismissProposal}
@@ -318,7 +327,7 @@ export function ChatPane({
 
 function TurnItemView(props: {
   item: TurnItem;
-  proposalsById: ReadonlyMap<string, DrawingProposal>;
+  getLiveProposal: ChatPaneProps["getLiveProposal"];
   actionsById: ReadonlyMap<string, ActionProposal>;
   onApplyProposal: (path: string, proposalId: string) => void;
   onDismissProposal: (path: string, proposalId: string) => void;
@@ -339,7 +348,7 @@ function TurnItemView(props: {
 
 function ToolCard({
   item,
-  proposalsById,
+  getLiveProposal,
   actionsById,
   onApplyProposal,
   onDismissProposal,
@@ -349,7 +358,7 @@ function ToolCard({
   onOpenFile,
 }: {
   item: ToolCallItem;
-  proposalsById: ReadonlyMap<string, DrawingProposal>;
+  getLiveProposal: ChatPaneProps["getLiveProposal"];
   actionsById: ReadonlyMap<string, ActionProposal>;
   onApplyProposal: (path: string, proposalId: string) => void;
   onDismissProposal: (path: string, proposalId: string) => void;
@@ -358,7 +367,12 @@ function ToolCard({
   onRevertTextChange: ChatPaneProps["onRevertTextChange"];
   onOpenFile: (path: string) => void;
 }) {
-  const proposal = item.proposal ? (proposalsById.get(item.proposal.id) ?? item.proposal) : null;
+  const recorded = item.proposal;
+  const liveProposal = recorded && getLiveProposal?.(recorded.path, recorded.id);
+  const proposal = liveProposal ?? recorded;
+  const proposalStatus =
+    liveProposal?.status ??
+    (recorded?.status === "pending" ? (getLiveProposal ? "stale" : "loading") : recorded?.status);
   const action = item.action ? (actionsById.get(item.action.id) ?? item.action) : null;
 
   return (
@@ -399,20 +413,14 @@ function ToolCard({
             <strong>図面の変更案（{proposal.appliedCount} 件）</strong>
             <span
               className={`badge ${
-                proposal.status === "applied"
+                proposalStatus === "applied"
                   ? "badge-ok"
-                  : proposal.status === "pending"
+                  : proposalStatus === "pending"
                     ? "badge-warn"
                     : ""
               }`}
             >
-              {proposal.status === "pending"
-                ? "未適用"
-                : proposal.status === "applied"
-                  ? "適用済み"
-                  : proposal.status === "dismissed"
-                    ? "却下済み"
-                    : "失効"}
+              {proposalStatus && PROPOSAL_STATUS_LABELS[proposalStatus]}
             </span>
           </div>
           <p style={{ margin: "6px 0 0", lineHeight: 1.5 }}>{proposal.summary}</p>
@@ -421,7 +429,12 @@ function ToolCard({
               診断: {proposal.diagnostics.map((d) => d.text).join(" / ")}
             </div>
           )}
-          {proposal.status === "pending" && (
+          {proposalStatus === "stale" && (
+            <p style={{ margin: "6px 0 0", fontSize: 12 }}>
+              現在の図面で変更案を作り直してください。
+            </p>
+          )}
+          {liveProposal?.status === "pending" && (
             <div className="card-actions">
               <button
                 type="button"

@@ -74,6 +74,21 @@ type OpenTab =
   | { kind: "spreadsheet"; path: string; data: ParsedSpreadsheet }
   | { kind: "image"; path: string; objectUrl: string };
 
+async function readTextTab(
+  fs: WorkspaceFs,
+  path: string,
+): Promise<Extract<OpenTab, { kind: "text" }>> {
+  const { decoded, stat } = await fs.readText(path);
+  return {
+    kind: "text",
+    path,
+    text: decoded.text,
+    savedText: decoded.text,
+    format: { encoding: decoded.encoding, eol: decoded.eol, bom: decoded.bom },
+    version: stat.version,
+  };
+}
+
 function createEmptySession(workspaceId: string): ChatSessionRecord {
   return {
     id: crypto.randomUUID(),
@@ -168,6 +183,16 @@ export function Workbench() {
     }
   }, []);
 
+  const closeTab = useCallback((tab: OpenTab) => {
+    if (tab.kind === "image") URL.revokeObjectURL(tab.objectUrl);
+    setTabs((prev) => {
+      if (!prev.includes(tab)) return prev;
+      const next = prev.filter((t) => t !== tab);
+      setActivePath((path) => (path === tab.path ? (next.at(-1)?.path ?? null) : path));
+      return next;
+    });
+  }, []);
+
   const loadDrawingScene = useCallback(
     async (k: BrowserKernel, path: string, place?: string) => {
       setLoadingScene(true);
@@ -233,15 +258,7 @@ export function Workbench() {
       }
 
       try {
-        const { decoded, stat } = await k.fs.readText(path);
-        const tab: OpenTab = {
-          kind: "text",
-          path,
-          text: decoded.text,
-          savedText: decoded.text,
-          format: { encoding: decoded.encoding, eol: decoded.eol, bom: decoded.bom },
-          version: stat.version,
-        };
+        const tab = await readTextTab(k.fs, path);
         setTabs((prev) => [...prev.filter((t) => t.path !== path), tab]);
       } catch (err) {
         notify(err instanceof Error ? err.message : "テキストファイルを開けませんでした。");
@@ -262,6 +279,7 @@ export function Workbench() {
         assets: assetsRef.current,
       });
 
+      const textReloads = new WeakMap<OpenTab, ReturnType<typeof readTextTab>>();
       nextKernel.setViewBridge({
         getViewState: () => {
           const curPath = activePathRef.current;
@@ -299,11 +317,30 @@ export function Workbench() {
           const t = tabsRef.current.find((tab) => tab.path === p);
           return t?.kind === "text" && t.text !== t.savedText;
         },
-        notifyFileChanged: (changedPath) => {
+        notifyFileChanged: (changedPath, kind) => {
           void refreshFiles(nextKernel);
           const tab = tabsRef.current.find((t) => t.path === changedPath);
-          if (tab?.kind === "text" && tab.text === tab.savedText) {
-            void openFileTab(nextKernel, changedPath);
+          if (!tab || (tab.kind === "text" && tab.text !== tab.savedText)) return;
+          if (kind === "deleted") {
+            textReloads.delete(tab);
+            closeTab(tab);
+          } else if (tab.kind === "text") {
+            const reload = readTextTab(fs, changedPath);
+            textReloads.set(tab, reload);
+            void reload
+              .then((updated) => {
+                // 連続する通知では最新の結果だけを、編集・閉鎖されていないタブに反映する。
+                setTabs((prev) =>
+                  textReloads.get(tab) === reload
+                    ? prev.map((t) => (t === tab ? updated : t))
+                    : prev,
+                );
+              })
+              .catch((err) => {
+                if (textReloads.get(tab) === reload) {
+                  notify(err instanceof Error ? err.message : "テキストを再読込できませんでした。");
+                }
+              });
           }
         },
       });
@@ -330,7 +367,7 @@ export function Workbench() {
         setActiveSessionId(fresh.id);
       }
     },
-    [kernel, openFileTab, refreshFiles],
+    [closeTab, kernel, notify, openFileTab, refreshFiles],
   );
 
   // カーネルの図面・確認札イベント購読
@@ -585,7 +622,7 @@ export function Workbench() {
         setTabs((prev) =>
           prev.map((t) =>
             t.kind === "text" && t.path === tab.path
-              ? { ...t, savedText: t.text, version: res.version }
+              ? { ...t, savedText: tab.text, version: res.version }
               : t,
           ),
         );
@@ -854,12 +891,14 @@ export function Workbench() {
                 kernel?.dismissAction("human", actionId);
               }}
               onRevertTextChange={async (changeId) => {
-                if (!kernel) return;
+                if (!kernel) return false;
                 try {
                   const rec = await kernel.revertTextChange("human", changeId);
                   notify(`「${rec.path}」を変更前へ戻しました。`);
+                  return true;
                 } catch (err) {
                   notify(err instanceof Error ? err.message : "元に戻せませんでした。");
+                  return false;
                 }
               }}
               onOpenFile={(p) => kernel && void openFileTab(kernel, p)}
@@ -912,14 +951,7 @@ export function Workbench() {
                     aria-label="タブを閉じる"
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (tab.kind === "image") URL.revokeObjectURL(tab.objectUrl);
-                      setTabs((prev) => {
-                        const next = prev.filter((t) => t.path !== tab.path);
-                        if (activePath === tab.path) {
-                          setActivePath(next[next.length - 1]?.path ?? null);
-                        }
-                        return next;
-                      });
+                      closeTab(tab);
                     }}
                   >
                     <X size={12} />

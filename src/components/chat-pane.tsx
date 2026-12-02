@@ -28,7 +28,9 @@ import type {
   TurnItem,
 } from "@/kernel/agent/types";
 import type { DrawingProposal, SelectionAttachment } from "@/kernel/drawing/types";
+import type { TextChangeRecord } from "@/kernel/fs/types";
 import type { ActionProposal } from "@/kernel/operations/types";
+import { getTextChangeRecord } from "@/kernel/storage/idb";
 
 type ChatPaneProps = {
   widthPx: number;
@@ -51,7 +53,7 @@ type ChatPaneProps = {
   onDismissProposal: (path: string, proposalId: string) => void;
   onExecuteAction: (actionId: string, options?: { force?: boolean }) => void;
   onDismissAction: (actionId: string) => void;
-  onRevertTextChange: (changeId: string) => void;
+  onRevertTextChange: (changeId: string) => Promise<boolean>;
   onOpenFile: (path: string) => void;
   onOpenAuthDialog: () => void;
 };
@@ -322,7 +324,7 @@ function TurnItemView(props: {
   onDismissProposal: (path: string, proposalId: string) => void;
   onExecuteAction: (actionId: string, options?: { force?: boolean }) => void;
   onDismissAction: (actionId: string) => void;
-  onRevertTextChange: (changeId: string) => void;
+  onRevertTextChange: ChatPaneProps["onRevertTextChange"];
   onOpenFile: (path: string) => void;
 }) {
   if (props.item.kind === "text") {
@@ -353,7 +355,7 @@ function ToolCard({
   onDismissProposal: (path: string, proposalId: string) => void;
   onExecuteAction: (actionId: string, options?: { force?: boolean }) => void;
   onDismissAction: (actionId: string) => void;
-  onRevertTextChange: (changeId: string) => void;
+  onRevertTextChange: ChatPaneProps["onRevertTextChange"];
   onOpenFile: (path: string) => void;
 }) {
   const proposal = item.proposal ? (proposalsById.get(item.proposal.id) ?? item.proposal) : null;
@@ -553,19 +555,60 @@ function ToolCard({
             }}
           >
             <span>テキスト更新: {item.textChange.path}</span>
-            <button
-              type="button"
-              className="btn"
-              disabled={item.textChange.reverted}
-              onClick={() => onRevertTextChange(item.textChange!.id)}
-            >
-              <RotateCcw size={12} />
-              <span>{item.textChange.reverted ? "復元済み" : "元に戻す"}</span>
-            </button>
+            <RevertTextButton
+              key={item.textChange.id}
+              change={item.textChange}
+              onRevert={onRevertTextChange}
+            />
           </div>
         </div>
       )}
     </div>
+  );
+}
+
+const revertLabels = {
+  checking: "履歴を確認中",
+  ready: "元に戻す",
+  restoring: "復元中",
+  reverted: "復元済み",
+};
+
+function RevertTextButton({
+  change,
+  onRevert,
+}: {
+  change: TextChangeRecord;
+  onRevert: ChatPaneProps["onRevertTextChange"];
+}) {
+  const [status, setStatus] = useState<keyof typeof revertLabels>("checking");
+  useEffect(() => {
+    if (change.reverted) return;
+    let active = true;
+    // 保存済みの会話では、札を作った後の復元結果を変更履歴から読み直す。
+    void getTextChangeRecord(change.id).then((record) => {
+      if (active) setStatus(record?.reverted ? "reverted" : "ready");
+    });
+    return () => {
+      active = false;
+    };
+  }, [change.id, change.reverted]);
+
+  const current = change.reverted ? "reverted" : status;
+  return (
+    <button
+      type="button"
+      className="btn"
+      disabled={current !== "ready"}
+      onClick={async () => {
+        setStatus("restoring");
+        const reverted = await onRevert(change.id);
+        setStatus(reverted ? "reverted" : "ready");
+      }}
+    >
+      <RotateCcw size={12} />
+      <span>{revertLabels[current]}</span>
+    </button>
   );
 }
 

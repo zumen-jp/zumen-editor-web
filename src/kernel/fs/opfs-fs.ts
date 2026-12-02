@@ -296,8 +296,15 @@ export class MemoryWorkspaceFs implements WorkspaceFs {
     this.dirs.add(p);
   }
 
-  async deleteEntry(relativePath: string): Promise<void> {
+  async deleteEntry(relativePath: string, options?: { expectedVersion?: string }): Promise<void> {
     const p = normalizeRelativePath(relativePath);
+    if (options?.expectedVersion !== undefined) {
+      const file = this.files.get(p);
+      if (!file) throw new WorkspaceConflictError(p, this.dirs.has(p) ? "dir" : "missing");
+      const currentVersion = `${file.lastModified}:${file.bytes.byteLength}`;
+      if (currentVersion !== options.expectedVersion)
+        throw new WorkspaceConflictError(p, currentVersion);
+    }
     if (this.files.delete(p)) return;
     if (!this.dirs.has(p)) throw new WorkspaceNotFoundError(p);
     const prefix = `${p}/`;

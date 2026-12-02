@@ -269,8 +269,32 @@ export class HandleWorkspaceFs implements WorkspaceFs {
     await this.resolveDir(normalized, true);
   }
 
-  async deleteEntry(relativePath: string): Promise<void> {
+  async deleteEntry(relativePath: string, options?: { expectedVersion?: string }): Promise<void> {
     const normalized = normalizeRelativePath(relativePath);
+    if (options?.expectedVersion !== undefined) {
+      try {
+        const handle = await this.resolveFile(normalized);
+        const file = await handle.getFile();
+        const currentVersion = makeVersion(file.size, file.lastModified);
+        if (currentVersion !== options.expectedVersion) {
+          throw new WorkspaceConflictError(normalized, currentVersion);
+        }
+        // Chrome のファイルハンドルから、版を確認した対象だけを削除する。
+        await (handle as FileSystemFileHandle & { remove(): Promise<void> }).remove();
+      } catch (error) {
+        if (
+          error instanceof WorkspaceNotFoundError ||
+          (error as DOMException)?.name === "NotFoundError"
+        ) {
+          throw new WorkspaceConflictError(normalized, "missing");
+        }
+        if ((error as DOMException)?.name === "TypeMismatchError") {
+          throw new WorkspaceConflictError(normalized, "dir");
+        }
+        throw error;
+      }
+      return;
+    }
     const parent = parentDirOf(normalized);
     const name = normalized.slice(parent ? parent.length + 1 : 0);
     const dir = await this.resolveDir(parent, false);

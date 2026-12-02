@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { findAvailablePath } from "../src/kernel/fs/destination";
+import { HandleWorkspaceFs } from "../src/kernel/fs/fsa-fs";
 import { MemoryWorkspaceFs } from "../src/kernel/fs/opfs-fs";
 import { decodeTextBytes, encodeTextBytes, findSjisUnencodable } from "../src/kernel/fs/text-codec";
-import { WorkspaceExistsError } from "../src/kernel/fs/types";
+import { WorkspaceConflictError, WorkspaceExistsError } from "../src/kernel/fs/types";
 import { parseSpreadsheetBytes } from "../src/kernel/sheet/reader";
 
 test("UTF-8 / Shift_JIS / UTF-16LE の文字コード・BOM・改行を無損失で往復できる", () => {
@@ -153,6 +154,42 @@ async function buildMinimalXlsx(): Promise<Uint8Array> {
   }
   return out;
 }
+
+test("版を指定した削除は、一致するファイルのハンドルだけを削除する", async () => {
+  const file = new File(["追記後"], "memo.txt", { lastModified: 1234 });
+  let removed = false;
+  const root = {
+    async getFileHandle(name: string) {
+      if (name === "folder") throw new DOMException("", "TypeMismatchError");
+      if (removed) throw new DOMException("", "NotFoundError");
+      return {
+        getFile: async () => file,
+        remove: async () => {
+          removed = true;
+        },
+      };
+    },
+  } as unknown as FileSystemDirectoryHandle;
+  const fs = new HandleWorkspaceFs({ id: "test", name: "test", kind: "fsa", root });
+  const { version } = await fs.stat("memo.txt");
+
+  await assert.rejects(
+    fs.deleteEntry("memo.txt", { expectedVersion: "旧版" }),
+    WorkspaceConflictError,
+  );
+  await assert.rejects(
+    fs.deleteEntry("folder", { expectedVersion: version }),
+    WorkspaceConflictError,
+  );
+  assert.equal(removed, false);
+
+  await fs.deleteEntry("memo.txt", { expectedVersion: version });
+  assert.equal(removed, true);
+  await assert.rejects(
+    fs.deleteEntry("memo.txt", { expectedVersion: version }),
+    WorkspaceConflictError,
+  );
+});
 
 test("排他書き込みと名前変更は、同名の既存ファイル・フォルダーを黙って上書きしない", async () => {
   const text = (s: string) => new TextEncoder().encode(s);
